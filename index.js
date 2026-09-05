@@ -15,7 +15,10 @@
  * 修改注意：host 半区修改后需重启应用生效（client 半区刷新页面即可）。
  */
 import z from "@deepseek-ai/schemastery";
-import { settingsNamespace } from "@deepseek-ai/dsh-settings";
+// DSH >= 0.1.2-rc.1 removed the `settingsNamespace` export from
+// `@deepseek-ai/dsh-settings`; use a plain string namespace instead
+// (same approach as `dsh-dupguard`).
+// import { settingsNamespace } from "@deepseek-ai/dsh-settings";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
@@ -29,7 +32,7 @@ export const name = "gui-hanhua";
 export const inject = ["settings", "timer"];
 
 /** 设置命名空间（settings.yaml 中的键）。 */
-const NS = settingsNamespace("gui-hanhua");
+const NS = "gui-hanhua";
 
 // ================= 默认翻译字典（纯数据，用户可在设置页覆盖） =================
 const DEFAULT_FLAGS = { master: true, persist: true, toolCards: true, pluginList: true, commandMenu: true, agentPreset: true };
