@@ -1,7 +1,7 @@
 {
   "name": "dsh-gui-hanhua",
-  "version": "1.1.0",
-  "description": "GUI可视信息汉化 V1.1 —— DeepSeek Harness 界面信息汉化插件（常驻版）",
+  "version": "2.0.0",
+  "description": "GUI可视信息汉化 V2.0 —— DeepSeek Harness 界面信息汉化插件（内核 0.2.x / EAC 6.0.1 适配）",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -12,12 +12,23 @@
   "dsh": {
     "client": {
       "platform": "web"
+    },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
     }
   },
   "files": [
     "index.js",
     "client.js",
+    "cordis.patch.yml",
     "vendor"
+  ],
+  "keywords": [
+    "dsh-plugin",
+    "i18n",
+    "chinese",
+    "deepseek-harness",
+    "localization"
   ],
   "license": "MIT"
 }
