@@ -1,21 +1,24 @@
 /**
- * dsh-gui-hanhua — GUI可视信息汉化 V1.1（常驻版）浏览器半区。
- * Hand-written ModuleLoader bundle（与 dsh-tool-vision 相同模式，无需构建步骤）。
+ * dsh-gui-hanhua — GUI可视信息汉化 V2.0（DSH 0.2.x / EAC 6.0.1 适配版）浏览器半区。
+ * Hand-written ModuleLoader bundle（无构建步骤，刷新页面即生效）。
  *
- * ============ 开源扩展指南（欢迎二次开发）============
- * 本插件将开源到 GitHub。所有"活代码"（可修改点）集中如下：
- *   1. 默认翻译字典：DEFAULT_TOOLS / DEFAULT_COMMANDS / DEFAULT_PLUGINS
- *      （新增工具/命令/插件的中文名与说明，直接在此追加条目）。
- *   2. 汉化生效开关：normalizeConfig 的 flags 归一化 + SettingsSection 概览的 SwitchRow。
- *   3. 翻译字典编辑：EntryRow / NewEntryForm（搜索、增删改、启用/禁用）。
- *   4. 命令面板双语：host 端 vendor/dsh-commands-hanua.js（dsh-commands 的 list() 钩子）。
- *   5. 权限选项双语：globalThis.__guiHanhuaPermissionDict（composer 与设置页选项）。
- *   6. AI 智能功能：runAiTask（"自动识别"/"AI 自检"——打开新对话自动发送任务提示词），
- *      提示词模板 buildAutoPrompt / buildSelfCheckPrompt，可自由定制任务指令。
- *   7. 界面文案：全部集中在 CSS 变量与 h(...) 调用中，无外部资源依赖。
- * 部署方式：复制本目录到 profiles/<profile>/node_modules/dsh-gui-hanhua/，
- * 并在 profiles/<profile>/cordis.patch.yml 注册（- id: gui-hanhua, name: 'dsh-gui-hanhua'）。
- * 注意：修改后无需构建（纯手写 bundle），刷新页面即生效（client 端）。
+ * ============ 架构 ============
+ *  1. 配置通道（跨内核自适应）：
+ *     - DSH 0.1.7+：ctx.configForms.get(entryId) -> ConfigForm
+ *       （getSnapshot/subscribe/set/mutate；快照 { status, value, revision, writable, mode }）。
+ *       写入落盘到 profile 的 cordis.patch.yml（命名空间 = 插件条目 id gui-hanhua）。
+ *     - <=0.1.6：回退 ctx.settingsScope.bind({ namespace: "gui-hanhua" })。
+ *     - 两者都没有：内存配置，仅本页有效（不影响其它界面）。
+ *  2. 汉化落点：slots 注册（settings.section / tool.call.toolview /
+ *     settings.plugins.tab / conversation.chat.commandview），全部带错误边界。
+ *  3. 命令面板说明：host 半区对 commands 服务的 list() 做内存级包装，
+ *     本文件只负责把字典与开关状态维持在当前配置上。
+ *
+ * ============ 可改点 ============
+ *  - 默认字典：DEFAULT_TOOLS / DEFAULT_COMMANDS / DEFAULT_PLUGINS / PRESETS
+ *  - 开关：normalizeConfig 的 flags 归一化 + SettingsSection 概览的 SwitchRow
+ *  - 字典编辑：EntryRow / NewEntryForm（搜索、增删改、启用/禁用）
+ *  - AI 智能功能：runAiTask（自动识别 / AI 自检）
  */
 window.__ModuleLoader__.load({
   id: "dsh-gui-hanhua",
@@ -523,6 +526,104 @@ var DEFAULT_PLUGINS = {
       return snap;
     }
 
+    // ================= 配置通道（跨内核自适应） =================
+    // DSH 0.1.7+：ctx.configForms.get(entryId) -> ConfigForm
+    //   快照 { status, value, base, user, revision, writable, mode }，set() 返回 Promise<boolean>
+    // <=0.1.6：ctx.settingsScope.bind({ namespace }) -> scope（同样的 getSnapshot/subscribe/set）
+    var ENTRY_CANDIDATES = ["gui-hanhua", "dsh-gui-hanhua", "include:gui-hanhua", "include:dsh-gui-hanhua"];
+
+    function findConfigForms(ctx) {
+      try { if (ctx.configForms && typeof ctx.configForms.get === "function") return ctx.configForms; } catch (e) { }
+      try { var forms = ctx.get("configForms"); if (forms && typeof forms.get === "function") return forms; } catch (e) { }
+      return null;
+    }
+    function findSettingsScopeBinder(ctx) {
+      try { if (ctx.settingsScope && typeof ctx.settingsScope.bind === "function") return ctx.settingsScope; } catch (e) { }
+      try { var binder = ctx.get("settingsScope"); if (binder && typeof binder.bind === "function") return binder; } catch (e) { }
+      return null;
+    }
+    function pickConfigForm(forms) {
+      var serving = null;
+      for (var i = 0; i < ENTRY_CANDIDATES.length; i += 1) {
+        var form = null;
+        try { form = forms.get(ENTRY_CANDIDATES[i]); } catch (e) { form = null; }
+        if (!form || typeof form.getSnapshot !== "function") continue;
+        try {
+          var snap = form.getSnapshot();
+          if (snap && snap.status === "ready") return { form: form, ns: ENTRY_CANDIDATES[i] };
+        } catch (e) { /* 继续 */ }
+        if (!serving) serving = { form: form, ns: ENTRY_CANDIDATES[i] };
+      }
+      return serving;
+    }
+    function wrapTransport(live, kind, ns) {
+      return {
+        kind: kind, ns: ns, live: true,
+        getSnapshot: function () { return live.getSnapshot(); },
+        set: function (field, value) {
+          try {
+            var result = live.set(field, value);
+            if (result && typeof result.catch === "function") result.catch(function (e) { console.error("[gui-hanhua] 保存配置失败:", e); });
+            return result;
+          } catch (e) { console.error("[gui-hanhua] 保存配置失败:", e); return undefined; }
+        },
+        dispose: function () { try { if (typeof live.dispose === "function") live.dispose(); } catch (e) { } }
+      };
+    }
+    function memoryTransport() {
+      var doc = {};
+      return {
+        kind: "memory", ns: "", live: false,
+        getSnapshot: function () { return { status: "ready", value: doc }; },
+        set: function (field, value) { doc[field] = value; return undefined; },
+        dispose: function () { }
+      };
+    }
+    // 统一门面：内部维护订阅者集合，底层通道（configForms / settingsScope / 内存）
+    // 晚到时就地切换，外部永远只看到 getSnapshot()/subscribe()/set()。
+    function acquireScope(ctx, onBound) {
+      var listeners = new Set();
+      var current = memoryTransport();
+      var bound = false;
+      var attempts = 0;
+      var notify = function () { listeners.forEach(function (listener) { try { listener(); } catch (e) { } }); };
+      var attach = function (transport) {
+        var was = bound;
+        current = transport;
+        try { if (typeof transport.subscribe === "function") transport.subscribe(notify); } catch (e) { }
+        if (!was && transport.live) { bound = true; try { onBound && onBound(transport); } catch (e) { } }
+        notify();
+      };
+      var tryBind = function () {
+        var forms = findConfigForms(ctx);
+        if (forms) {
+          var picked = pickConfigForm(forms);
+          if (picked) { attach(wrapTransport(picked.form, "configForms", picked.ns)); return true; }
+        }
+        var binder = findSettingsScopeBinder(ctx);
+        if (binder) {
+          try { attach(wrapTransport(binder.bind({ namespace: "gui-hanhua" }), "settingsScope", "gui-hanhua")); return true; } catch (e) { }
+        }
+        return false;
+      };
+      if (!tryBind()) {
+        var retry = function () {
+          if (bound || attempts >= 25) return;
+          attempts += 1;
+          if (tryBind()) return;
+          setTimeout(retry, 600);
+        };
+        setTimeout(retry, 600);
+      }
+      return {
+        kind: function () { return current.kind; },
+        getSnapshot: function () { return current.getSnapshot(); },
+        subscribe: function (listener) { listeners.add(listener); return function () { listeners.delete(listener); }; },
+        set: function (field, value) { return current.set(field, value); },
+        dispose: function () { listeners.clear(); current.dispose(); }
+      };
+    }
+
     // ================= 错误边界 =================
     var ErrorBoundary = (function () {
       function ErrorBoundary(props) {
@@ -792,8 +893,8 @@ var DEFAULT_PLUGINS = {
       var TABS = [["overview", "概览"], ["tools", "工具汉化"], ["commands", "命令汉化"], ["plugins", "插件汉化"], ["data", "数据"], ["help", "帮助"]];
       return h("div", { className: "__gh_settings" },
         h("div", { className: "__gh_hero" },
-          h("div", { className: "__gh_hero-title" }, "GUI可视信息汉化 V" + (uc.localVersion || "1.1.0")),
-          h("div", { className: "__gh_hero-sub" }, "DeepSeek Harness 界面信息汉化 · 常驻版（设置自动保存到磁盘）")),
+          h("div", { className: "__gh_hero-title" }, "GUI可视信息汉化 V" + (globalThis.__guiHanhuaVersion || uc.localVersion || "2.0.0")),
+          h("div", { className: "__gh_hero-sub" }, "DeepSeek Harness 界面信息汉化 · 内核 0.2.x / EAC 6 适配（配置写入当前 profile 补丁）")),
         h("div", { className: "__gh_tabs" }, TABS.map(function (t) {
           return h("button", { key: t[0], type: "button", className: "__gh_tab" + (tab === t[0] ? " is-active" : ""), onClick: function () { setTab(t[0]); } }, t[1]);
         })),
@@ -808,10 +909,10 @@ var DEFAULT_PLUGINS = {
             h(SwitchRow, { checked: !!cfg.flags.toolCards, onChange: function (v) { applyPatch({ flags: { toolCards: v } }); }, label: "工具卡片汉化", hint: "对话中 AI 工具调用卡片显示中文名称与说明" }),
             h(SwitchRow, { checked: !!cfg.flags.pluginList, onChange: function (v) { applyPatch({ flags: { pluginList: v } }); }, label: "插件列表汉化", hint: "设置 → 插件 → 插件列表显示中文名称" }),
             h(SwitchRow, { checked: !!cfg.flags.commandMenu, onChange: function (v) { applyPatch({ flags: { commandMenu: v } }); }, label: "命令面板汉化", hint: "/ 命令菜单中每条命令显示中文说明（命令名保持英文，执行不受影响）" }),
-            h(SwitchRow, { checked: !!cfg.flags.agentPreset, onChange: function (v) { applyPatch({ flags: { agentPreset: v } }); }, label: "Agent预设汉化", hint: "新会话页与设置中的 Agent 预设显示中文名称与说明（字典可在 settings.yaml 的 gui-hanhua.presets 段维护，AI 自动识别也会扫描预设）" }),
-            h(SwitchRow, { checked: !!cfg.flags.persist, onChange: function (v) { applyPatch({ flags: { persist: v } }); }, label: "配置持久化", hint: "修改自动保存到磁盘 settings.yaml；关闭后修改仅本次会话生效" })),
+            h(SwitchRow, { checked: !!cfg.flags.agentPreset, onChange: function (v) { applyPatch({ flags: { agentPreset: v } }); }, label: "Agent预设汉化", hint: "新会话页与设置中的 Agent 预设显示中文名称与说明（字典在本插件配置的 presets 段维护，AI 自动识别也会扫描预设）" }),
+            h(SwitchRow, { checked: !!cfg.flags.persist, onChange: function (v) { applyPatch({ flags: { persist: v } }); }, label: "配置持久化", hint: "修改写入当前 profile 的 cordis.patch.yml（0.1.7+）或 settings.yaml（旧内核）；关闭后仅本次会话生效" })),
           // ===== AI 智能功能（自动识别 / AI 自检）=====
-          // 自动识别：让 AI 分析当前未汉化的插件并自动补全汉化字典（写入 settings.yaml，插件即时生效）。
+          // 自动识别：让 AI 分析当前未汉化的插件并自动补全汉化字典（写入当前 profile 补丁，插件即时生效）。
           // AI 自检：让 AI 检查插件文件/配置/注册状态，发现问题自动修复或给出建议。
           h("div", { className: "__gh_ai" },
             h("div", { className: "__gh_ai-title" }, "智能功能"),
@@ -833,7 +934,7 @@ var DEFAULT_PLUGINS = {
             h("div", { className: "__gh_ai-actions" },
               h("button", { type: "button", className: "__gh_btn", onClick: function () { if (checkUpdate) checkUpdate(); } }, "检查更新"),
               ucStatus === "update-available" ? h("button", { type: "button", className: "__gh_btn primary", onClick: function () { if (confirmUpdate) confirmUpdate(uc.remoteVersion); } }, "立即更新") : null)),
-          h("p", { className: "__gh_note" }, "本插件为常驻插件：应用启动自动加载，配置自动保存到磁盘，刷新或重启后全部自动恢复。"))
+          h("p", { className: "__gh_note" }, "常驻插件：启动自动加载。配置写入当前 profile 的 cordis.patch.yml（0.1.7+）或 settings.yaml（旧内核），刷新或重启后全部自动恢复。"))
           : null,
         tab === "tools" ? h("div", { className: "__gh_section" },
           h("div", { className: "__gh_search" },
@@ -848,7 +949,7 @@ var DEFAULT_PLUGINS = {
           h("div", { className: "__gh_search" },
             h("span", { className: "__gh_search-icon", "aria-hidden": true }, "⌕"),
             h("input", { type: "search", value: q, placeholder: "搜索命令", "aria-label": "搜索命令", onChange: function (e) { setQ(e.currentTarget.value); } })),
-          h("div", { className: "__gh_hint" }, "命令说明用于命令执行后的对话行。输入 / 弹出的命令菜单受平台沙箱限制无法在插件层汉化（命令名与说明由系统渲染）。"),
+          h("div", { className: "__gh_hint" }, "命令说明同时用于命令执行行与输入 / 弹出的命令菜单（host 半区对 commands 服务做了只读包装；命令名保持英文）。"),
           h("div", { className: "__gh_list" }, filter(commandNames).map(function (k) {
             return h(EntryRow, { key: k, section: "commands", keyName: k, value: cfg.commands[k], store: s, applyPatch: applyPatch });
           })),
@@ -906,7 +1007,7 @@ var DEFAULT_PLUGINS = {
           h("div", { className: "__gh_data-info" }, h("h4", null, "恢复默认"), h("p", null, "丢弃全部自定义修改，恢复插件内置的默认翻译字典。")),
           h("button", { type: "button", className: "__gh_btn danger", onClick: doReset }, "恢复默认")),
         h("div", { className: "__gh_data-row" },
-          h("div", { className: "__gh_data-info" }, h("h4", null, "持久化说明"), h("p", null, "本插件配置自动保存到磁盘 settings.yaml，应用重启后自动恢复；关闭「配置持久化」后修改仅本次会话生效。")),
+          h("div", { className: "__gh_data-info" }, h("h4", null, "持久化说明"), h("p", null, "本插件配置写入当前 profile 的 cordis.patch.yml 中 id: gui-hanhua 条目的 config 段（旧内核为 settings.yaml），应用重启后自动恢复；关闭「配置持久化」后修改仅本次会话生效。")),
           h("span", { className: "__gh_hint-inline" }, cfg.flags.persist ? "已开启" : "已关闭")),
         msg !== "" ? h("p", { className: "__gh_note" }, msg) : null);
     }
@@ -931,17 +1032,17 @@ var DEFAULT_PLUGINS = {
           h("p", null, "· 工具卡片汉化：对话中 AI 工具调用卡片的中文名称与说明；"),
           h("p", null, "· 插件列表汉化：设置 → 插件 → 插件列表的中文名称；"),
           h("p", null, "· 命令面板汉化：/ 命令菜单中每条命令的中文说明（命令名保持英文）；"),
-          h("p", null, "· Agent预设汉化：新会话页与设置中的 Agent 预设显示中文名称与说明（字典在 settings.yaml 的 gui-hanhua.presets 段维护，AI 自动识别也会扫描预设）；"),
-          h("p", null, "· 配置持久化：所有修改自动保存到磁盘 settings.yaml；"),
+          h("p", null, "· Agent预设汉化：新会话页与设置中的 Agent 预设显示中文名称与说明（字典在配置的 presets 段维护，AI 自动识别也会扫描预设）；"),
+          h("p", null, "· 配置持久化：所有修改写入当前 profile 的 cordis.patch.yml（0.1.7+）或 settings.yaml（旧内核）；"),
           h("p", null, "· 工具 / 命令 / 插件三个字典页：可搜索、编辑、新增、删除、启用 / 禁用翻译条目；"),
           h("p", null, "· 数据页：导出配置（JSON 备份）、导入配置（整体替换）、恢复默认（还原内置字典）。"),
           h("h4", null, "智能功能（AI 自动识别 / AI 自检）"),
-          h("p", null, "1. 「自动识别」：点击后打开一个新对话，自动向 AI 发送任务——AI 会读取当前已安装但未汉化的插件清单，生成中文名与说明并写入 settings.yaml 的 gui-hanhua 段（插件/工具/命令/Agent 预设全覆盖），完成后插件即时生效；"),
+          h("p", null, "1. 「自动识别」：点击后打开一个新对话，自动向 AI 发送任务——AI 会读取当前已安装但未汉化的插件清单，生成中文名与说明并写入当前 profile 的 cordis.patch.yml 中 gui-hanhua 的 config 段（插件/工具/命令/Agent 预设全覆盖），完成后插件即时生效；"),
           h("p", null, "2. 「AI 自检」：点击后打开新对话，AI 检查插件注册状态、文件完整性、配置完整性与冲突情况，能直接修复的问题自动修复，其余给出建议；"),
           h("p", null, "3. 注意：两种功能都会消耗 token；AI 写配置文件时需要您在场确认授权；执行结果请切换到新对话查看。"),
           h("h4", null, "常驻与持久化"),
           h("p", null, "· 本插件是常驻插件：应用启动时自动加载（web-desktop 与 web 两个 profile 均已注册），无需手动运行；"),
-          h("p", null, "· 「配置持久化」开启后，翻译配置自动保存到磁盘 settings.yaml，应用重启后自动恢复；关闭后仅本次会话生效；"),
+          h("p", null, "· 「配置持久化」开启后，翻译配置自动写入当前 profile 的 cordis.patch.yml（0.1.7+）或 settings.yaml（旧内核），应用重启后自动恢复；关闭后仅本次会话生效；"),
           h("p", null, "· 「汉化功能总开关」：一键开启或关闭全部汉化效果，关闭后界面恢复原版，随时可再开启。"),
           h("h4", null, "使用要点"),
           h("p", null, "· 所有修改即时生效，无需刷新；"),
@@ -961,7 +1062,8 @@ var DEFAULT_PLUGINS = {
     }
 
     // ================= 插件主体 =================
-    var inject = ["slots", "settingsScope", "remote", "remote.pluginInventory"];
+    var inject = ["slots", "remote", "remote.pluginInventory"];
+    // configForms / settingsScope 运行时探测：写进 inject 会让缺少该服务的旧内核完全不加载本插件。
     var name = "gui-hanhua";
 
     // 总入口：任何初始化异常只记录日志，绝不逃逸（防止拖垮整个客户端模块加载）
@@ -984,8 +1086,8 @@ var DEFAULT_PLUGINS = {
           "danger-full-access": "完全访问"
         };
       } catch (e) { /* 忽略 */ }
-      var scope = ctx.settingsScope.bind({ namespace: "gui-hanhua" });
       var store = createStore();
+      var scope = null; // 在 sync 定义之后绑定：configForms 服务可能晚于本插件挂载
       // Agent 预设双语字典：受「Agent预设汉化」开关控制（flags.agentPreset）。
       // 开启时写入浏览器全局（dsh-client-ui-agent-preset 的 patch 钩子按预设 id 读取），
       // 关闭时置空（预设显示原数据）；切换开关即时生效。
@@ -1007,7 +1109,7 @@ var DEFAULT_PLUGINS = {
           var merged = {};
           // 1) 内置默认（client）为底
           for (var k in PRESET_DICT) merged[k] = PRESET_DICT[k];
-          // 2) settings.yaml 的 gui-hanhua.presets 段覆盖/补充（AI 自动识别写入的数据也在这里）
+          // 2) 插件配置的 presets 段覆盖/补充（AI 自动识别写入的数据也在这里）
           var p = cfgNow.presets || {};
           for (var k2 in p) {
             var e = p[k2];
@@ -1026,6 +1128,7 @@ var DEFAULT_PLUGINS = {
       var alive = true;
       var sync = function () {
         if (!alive) return;
+        if (!scope) return;
         try {
           var snap = scope.getSnapshot();
           // 4.1+ 快照是包装对象，文档在 value 里；旧版直接返回文档。解包后归一化，
@@ -1033,6 +1136,9 @@ var DEFAULT_PLUGINS = {
           store.set(normalizeConfig(unwrapSnapshot(snap), true));
         } catch (e) { console.error("[gui-hanhua] 同步配置失败:", e); }
       };
+      scope = acquireScope(ctx, function () { try { sync(); } catch (e) { } try { syncAll(); } catch (e) { } });
+      // 诊断入口：CDP/控制台可查当前绑定的配置通道（configForms | settingsScope | memory）。
+      try { globalThis.__guiHanhuaScope = scope; globalThis.__guiHanhuaVersion = "2.0.0"; } catch (e) { }
       sync();
       var un = typeof scope.subscribe === "function" ? scope.subscribe(sync) : null;
       ctx.effect(function () {
@@ -1059,10 +1165,10 @@ var DEFAULT_PLUGINS = {
 
       var registry = {
         tools: new Map(),
-        pluginTab: null,
+        pluginTabs: [],
         commandRows: new Map(),
         disposeTools: function () { this.tools.forEach(function (off) { try { off(); } catch (e) { } }); this.tools.clear(); },
-        disposePluginTab: function () { if (this.pluginTab) { try { this.pluginTab(); } catch (e) { } this.pluginTab = null; } },
+        disposePluginTab: function () { var self = this; self.pluginTabs.forEach(function (off) { try { off(); } catch (e) { } }); self.pluginTabs.length = 0; },
         disposeCommandRows: function () { this.commandRows.forEach(function (off) { try { off(); } catch (e) { } }); this.commandRows.clear(); }
       };
       var syncTools = function () {
@@ -1080,15 +1186,23 @@ var DEFAULT_PLUGINS = {
           } catch (e) { /* 单个工具注册失败：跳过 */ }
         });
       };
+      // 插件面板槽位名字随内核变过：
+      //   0.1.x ~ 0.2.2  settings.plugins.tab（设置 → 内置插件）
+      //   0.2.3+         plugins.tab（新的插件管理页）
+      // 两个都尝试注册，槽位不存在时 register 会抛错并被单个 catch 吞掉。
+      var PLUGIN_TAB_SLOTS = ["settings.plugins.tab", "plugins.tab"];
       var syncPluginTab = function () {
         registry.disposePluginTab();
         var cfg = store.get();
         if (!cfg || !cfg.flags || !cfg.flags.master || !cfg.flags.pluginList) return;
-        try {
-          registry.pluginTab = slots.register({ name: "settings.plugins.tab", id: "all", priority: -1, label: function () { return "插件列表"; } }, function (props) {
-            return h(ErrorBoundary, { fallback: SAFE_FALLBACK }, h(HanhuaPluginListTab, Object.assign({}, props, { store: store, listInventory: listInventory })));
-          });
-        } catch (e) { /* 槽位未声明：跳过 */ }
+        PLUGIN_TAB_SLOTS.forEach(function (slotName) {
+          try {
+            var off = slots.register({ name: slotName, id: "all", priority: -1, label: function () { return slotName === "plugins.tab" ? "汉化对照表" : "插件列表"; } }, function (props) {
+              return h(ErrorBoundary, { fallback: SAFE_FALLBACK }, h(HanhuaPluginListTab, Object.assign({}, props, { store: store, listInventory: listInventory })));
+            });
+            if (typeof off === "function") registry.pluginTabs.push(off);
+          } catch (e) { /* 槽位未声明：跳过 */ }
+        });
       };
       var syncCommandRows = function () {
         registry.disposeCommandRows();
@@ -1175,11 +1289,12 @@ var DEFAULT_PLUGINS = {
               mergedCommands = mergeSection("commands", freshSnap.commands, next.commands);
               mergedPresets = mergeSection("presets", freshSnap.presets, next.presets);
             }
-            scope.set("flags", mergedFlags);
-            scope.set("tools", mergedTools);
-            scope.set("plugins", mergedPlugins);
-            scope.set("commands", mergedCommands);
-            scope.set("presets", mergedPresets);
+            [["flags", mergedFlags], ["tools", mergedTools], ["plugins", mergedPlugins], ["commands", mergedCommands], ["presets", mergedPresets]].forEach(function (pair) {
+              try {
+                var wrote = scope.set(pair[0], pair[1]);
+                if (wrote && typeof wrote.catch === "function") wrote.catch(function (e) { console.error("[gui-hanhua] 保存配置失败:", e); });
+              } catch (e) { console.error("[gui-hanhua] 保存配置失败:", e); }
+            });
           } catch (e) { console.error("[gui-hanhua] 保存配置失败:", e); }
         }
         // 预设字典同步（开关切换 / 字典变化即时生效）
@@ -1197,31 +1312,32 @@ var DEFAULT_PLUGINS = {
         var list = unlocalized && unlocalized.length > 0 ? unlocalized.join("\n") : "（当前暂未发现未汉化插件，请自行扫描）";
         return "【GUI 自动汉化任务】\n" +
           "请帮助汉化 DeepSeek Harness 的界面信息（插件名 / 工具名 / 命令说明 / Agent 预设）。\n" +
-          "当前已安装但尚未汉化的插件/工具（英文原名）：\n" + list + "\n\n" +
-          "请执行：\n" +
-          "1. 先确认 DSH 配置目录：运行命令 `echo $env:USERPROFILE` 得到用户目录，DSH 配置目录即 <用户目录>\\.dsh（Linux/macOS 为 ~/.dsh）。\n" +
-          "2. 读取 <DSH配置目录>\\settings.yaml 中 gui-hanhua 段的 tools / plugins / commands / presets 字典，了解已有条目的格式（zh / desc / enabled）。\n" +
+          "当前已安装但尚未汉化的插件/工具（英文原名）：\n" + list +
+          "" +
+          "\n\n请执行：\n" +
+          "1. 先确认配置根目录：运行 `echo $env:DSH_HOME`（为空则用 <用户目录>\\.dsh），再列出 <DSH配置目录>\\profiles\\ 下的 profile 目录（通常是 web-desktop 与 web）。\n" +
+          "2. 打开 <DSH配置目录>\\profiles\\<profile>\\cordis.patch.yml，找到 id 为 gui-hanhua 的条目：\n" +
+          "   - 内核 0.1.7+（含 0.2.x / EAC 6）：配置在它的 config: 段，含 flags / tools / plugins / commands / presets，条目格式 zh / desc / enabled；\n" +
+          "   - 更老的内核：配置在 <DSH配置目录>\\settings.yaml 的 gui-hanhua 段。\n" +
           "3. 为上一步列出的每个未汉化条目设计简短中文名（zh）与一句话中文说明（desc）。\n" +
-          "4. 将新增条目写入 settings.yaml 对应的段（插件→plugins，工具→tools，命令→commands），保持 YAML 缩进与现有条目一致。\n" +
-          "5. 额外任务——Agent 预设汉化：扫描 <DSH配置目录>\\.agent-presets\\ 目录下所有预设（每个子目录的 preset.yml 含 name / description / order），" +
-          "对照 settings.yaml 的 gui-hanhua.presets 段（zh / desc / enabled 格式），为 name 或 description 仍为英文（或缺失条目）的预设设计中文名（zh）与中文说明（desc），" +
-          "写入 gui-hanhua.presets 段（enabled: true，保持 YAML 格式）。\n" +
+          "4. 把新增条目写回同一位置对应的小节（插件→plugins，工具→tools，命令→commands），保持 YAML 缩进与既有条目一致；不要新建别的段。\n" +
+          "5. 额外任务——Agent 预设汉化：扫描 <DSH配置目录>\\.agent-presets\\ 下所有预设（每个子目录的 preset.yml 含 name / description / order），对照配置里的 presets 段（zh / desc / enabled 格式），为 name 或 description 仍为英文（或缺失）的预设设计中文名与中文说明，写入 presets 段（enabled: true）。\n" +
           "6. 若无法直接写该文件（沙箱/权限），请明确请求用户授权后重试。\n" +
           "7. 完成后简要汇报：新增了多少条汉化（插件 / 工具 / 命令 / 预设分别多少）。\n\n" +
-          "注意：命令名/工具名/预设 id 本身保持英文不变，只汉化显示名称与说明；不要修改 settings.yaml 中其他插件的配置。";
+          "注意：命令名 / 工具名 / 预设 id 本身保持英文不变，只汉化显示名称与说明；不要改动其它插件的配置。";
       };
       var buildSelfCheckPrompt = function () {
         return "【GUI 汉化插件自检任务】\n" +
           "请检查 DeepSeek Harness 的「GUI可视信息汉化」（gui-hanhua）插件：\n" +
-          "1. 先确认 DSH 配置目录：运行 `echo $env:USERPROFILE` 得到用户目录，DSH 配置目录即 <用户目录>\\.dsh（Linux/macOS 为 ~/.dsh）。\n" +
-          "2. 读取 <DSH配置目录>\\profiles\\web-desktop\\cordis.patch.yml 与 <DSH配置目录>\\profiles\\web\\cordis.patch.yml，确认 gui-hanhua 注册存在且 disabled 为 false。\n" +
-          "3. 检查 <DSH配置目录>\\profiles\\web-desktop\\node_modules\\dsh-gui-hanhua\\ 与 <DSH配置目录>\\profiles\\web\\node_modules\\dsh-gui-hanhua\\ 的文件完整性（client.js / index.js / package.json / vendor/ 是否存在且编码正常）。\n" +
-          "4. 检查 <DSH配置目录>\\settings.yaml 中 gui-hanhua 段：flags（master/persist/toolCards/pluginList/commandMenu/agentPreset）、tools、plugins、commands、presets 是否完整，master 是否为 true。\n" +
-          "5. 检查 gui-hanhua.presets 段：是否存在、条目格式（zh / desc / enabled）是否完整、与 <DSH配置目录>\\.agent-presets\\ 目录下的预设是否匹配（缺少条目或存在多余条目）。\n" +
-          "6. 检查 <DSH配置目录>\\.agent-presets\\ 下各预设的 preset.yml 编码是否正常（UTF-8、无乱码、可正常解析）。\n" +
-          "7. 检查插件是否有明显的冲突或配置损坏（例如注册被禁用、文件缺失、字典为空）。\n" +
-          "8. 发现问题：说明原因并给出修复建议；能直接修复的（如配置字段缺失、presets 段补全）请直接修复（若需权限请先请求）。\n" +
-          "9. 完成汇报：插件状态 + 发现的问题 + 已修复内容。";
+          "1. 先确认配置根目录：运行 `echo $env:DSH_HOME`（为空则用 <用户目录>\\.dsh），列出 <DSH配置目录>\\profiles\\ 下的 profile 目录。\n" +
+          "2. 检查每个 profile 的 <DSH配置目录>\\profiles\\<profile>\\cordis.patch.yml：确认存在 id 为 gui-hanhua 的条目、且没有被 disabled: true。\n" +
+          "3. 检查插件文件完整性：<DSH配置目录>\\profiles\\<profile>\\node_modules\\dsh-gui-hanhua\\ 下的 client.js / index.js / package.json / cordis.patch.yml / vendor\\ 是否存在、编码是否为 UTF-8。\n" +
+          "4. 检查 gui-hanhua 配置段：flags（master / persist / toolCards / pluginList / commandMenu / agentPreset）与 tools / plugins / commands / presets 是否齐全，master 是否为 true；内核 0.1.7+ 看 cordis.patch.yml 的 config: 段，旧内核看 settings.yaml。\n" +
+          "5. 检查 presets 段与 <DSH配置目录>\\.agent-presets\\ 下的预设是否匹配（缺条目/多余条目/格式不全）。\n" +
+          "6. 检查 .agent-presets 下各 preset.yml 编码（UTF-8、无乱码、可解析）。\n" +
+          "7. 检查明显冲突：注册被禁用、文件缺失、字典为空、同名条目重复。\n" +
+          "8. 发现问题说明原因；能直接修的（配置字段缺失、presets 补全）直接修（需权限先请求）。\n" +
+          "9. 完成后汇报：插件状态 + 发现的问题 + 已修复内容。";
       };
       // 发送提示词到指定会话（多路径容错）：
       //   路径1：binding.session.prompt(...) 直调（conversation.sendSession 内部同款）
@@ -1338,13 +1454,15 @@ var DEFAULT_PLUGINS = {
       var requestUpdateCheck = function () {
         try {
           var uc = (store.get().updateCheck && typeof store.get().updateCheck === "object") ? store.get().updateCheck : {};
-          scope.set("updateCheck", Object.assign({}, uc, { trigger: Date.now() }));
+          var wrote = scope.set("updateCheck", Object.assign({}, uc, { trigger: Date.now() }));
+          if (wrote && typeof wrote.catch === "function") wrote.catch(function (e) { console.error("[gui-hanhua] 触发版本检查失败:", e); });
         } catch (e) { console.error("[gui-hanhua] 触发版本检查失败:", e); }
       };
       var confirmUpdate = function (version) {
         try {
           var uc = (store.get().updateCheck && typeof store.get().updateCheck === "object") ? store.get().updateCheck : {};
-          scope.set("updateCheck", Object.assign({}, uc, { confirmAt: Date.now(), confirmVersion: version }));
+          var wrote2 = scope.set("updateCheck", Object.assign({}, uc, { confirmAt: Date.now(), confirmVersion: version }));
+          if (wrote2 && typeof wrote2.catch === "function") wrote2.catch(function (e) { console.error("[gui-hanhua] 确认更新失败:", e); });
         } catch (e) { console.error("[gui-hanhua] 确认更新失败:", e); }
       };
 
@@ -1362,9 +1480,11 @@ var DEFAULT_PLUGINS = {
       try {
         slots.inject("tool.call.toolview", function () { try { sync(); } catch (e) { } try { syncTools(); } catch (e) { console.error("[gui-hanhua] 工具卡片同步失败:", e); } return function () { registry.disposeTools(); }; });
       } catch (e) { /* 跳过 */ }
-      try {
-        slots.inject("settings.plugins.tab", function () { try { sync(); } catch (e) { } try { syncPluginTab(); } catch (e) { console.error("[gui-hanhua] 插件列表同步失败:", e); } return function () { registry.disposePluginTab(); }; });
-      } catch (e) { /* 跳过 */ }
+      PLUGIN_TAB_SLOTS.forEach(function (slotName) {
+        try {
+          slots.inject(slotName, function () { try { sync(); } catch (e) { } try { syncPluginTab(); } catch (e) { console.error("[gui-hanhua] 插件列表同步失败:", e); } return function () { registry.disposePluginTab(); }; });
+        } catch (e) { /* 跳过 */ }
+      });
       try {
         slots.inject("conversation.chat.commandview", function () { try { sync(); } catch (e) { } try { syncCommandRows(); } catch (e) { console.error("[gui-hanhua] 命令行同步失败:", e); } return function () { registry.disposeCommandRows(); }; });
       } catch (e) { /* 跳过 */ }
