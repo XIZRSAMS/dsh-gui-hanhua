@@ -8,14 +8,14 @@
 >
 > **语言永远不会成为 Agent 的门槛。**
 
-![Version](https://img.shields.io/badge/version-1.1.0-blue)
+![Version](https://img.shields.io/badge/version-2.0.0-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Topic](https://img.shields.io/badge/topic-dsh--plugin-brightgreen)
 ![Platform](https://img.shields.io/badge/platform-DeepSeek%20Harness-8A2BE2)
 
-**📌 Current version: v1.1.0**
+**📌 Current version: v2.0.0** · kernels **0.1.7 ~ 0.2.3** (including **EAC 6.0.1**, kernel 0.2.0-rc.2)
 
-A **resident** localization plugin that makes the DeepSeek Harness interface speak your language — tool cards, plugin lists, command menus, permission selectors, all in Chinese (with English originals preserved).
+A **resident** localization plugin that makes the DeepSeek Harness interface speak Chinese — tool cards, plugin lists, command menus, Agent presets and permission selectors, with English originals preserved.
 
 [🇨🇳 中文文档](./README.md)
 
@@ -23,18 +23,22 @@ A **resident** localization plugin that makes the DeepSeek Harness interface spe
 
 ---
 
+> ⚠️ **Kernel note**: v1.x only supports ≤ 0.1.1. Since 0.1.2-rc.1 the `settingsNamespace` export was removed (old builds break the whole web profile), and since 0.1.7 the settings model changed to `SettingsForms` + volatile Config — use v2.0.0. See [CHANGELOG](./CHANGELOG.md).
+
 ## ✨ Features
 
 | | Feature | Description |
 |---|---|---|
-| 🃏 | **Tool Card Localization** | AI tool-call cards in conversations show Chinese names + one-line descriptions (e.g. `pwsh` → 执行 PowerShell) |
-| 📦 | **Plugin List Localization** | Settings → Plugins shows Chinese names for 230+ plugins, English originals kept |
-| ⌨️ | **Command Menu Bilingual** | `/` menu shows **English command names + Chinese descriptions** — `/plan` → 计划模式：进入或退出计划模式（先规划后执行） |
+| 🃏 | **Tool Card Localization** | AI tool-call cards show Chinese names + one-line descriptions (`pwsh` → 执行 PowerShell) |
+| 📦 | **Plugin List Localization** | 190+ plugin names in Chinese, English originals kept |
+| ⌨️ | **Command Menu Bilingual** | `/` menu shows **English command names + Chinese descriptions** |
 | 🔐 | **Permission Selector Bilingual** | `Read Only（只读）` / `Workspace Write（工作区写入）` / `Full access（完全访问）` |
-| 🎛️ | **Master Switch & Per-feature Switches** | One-click enable/disable everything, or each feature independently |
-| 💾 | **Persistence** | All dictionaries auto-save to `settings.yaml`, restored after restart |
-| 🤖 | **AI Auto-Localization** | One click opens a new conversation and lets the Agent analyze & translate any un-localized plugins automatically |
-| 🩺 | **AI Self-Check** | One click lets the Agent inspect plugin files, configs and registration, then auto-fix issues |
+| 🧩 | **Agent Preset Localization** | Preset names and descriptions in Chinese (9 built in, extensible) |
+| 🎛️ | **Master & Per-feature Switches** | Enable/disable everything or each feature independently |
+| 💾 | **Persistence** | Dictionaries are written into the current profile patch; restored after restart |
+| 🤖 | **AI Auto-Localization** | Opens a new conversation and lets the Agent fill in untranslated plugins |
+| 🩺 | **AI Self-Check** | The Agent inspects files, config and registration, then fixes what it can |
+| 🔄 | **Version Check** | Compares against the GitHub repository on start and can update in place |
 
 ---
 
@@ -42,33 +46,21 @@ A **resident** localization plugin that makes the DeepSeek Harness interface spe
 
 <div align="center">
 
-**Main Settings Page** — master switch, feature switches & smart functions
+**Main settings page** — master switch, six feature switches and smart functions (v2.0.0)
 
-<img src="./assets/main.jpg" alt="Main settings page" width="500"/>
-
-<br/><br/>
-
-**Plugin list fully localized** — 230+ plugins with Chinese names & descriptions
-
-<img src="./assets/plugin-list.png" alt="Plugin list localized" width="640"/>
+<img src="./assets/screenshot-v2-settings.png" alt="Main settings page" width="500"/>
 
 <br/><br/>
 
-**Command menu bilingual** — English command name + Chinese description
+**Bilingual command menu** — English command names + Chinese descriptions
 
-<img src="./assets/command-menu.png" alt="Command menu bilingual" width="480"/>
-
-<br/><br/>
-
-**Permission selector bilingual** — `Read Only（只读）` / `Workspace Write（工作区写入）` / `Full access（完全访问）`
-
-<img src="./assets/permission.png" alt="Permission selector bilingual" width="400"/>
+<img src="./assets/command-menu.png" alt="Bilingual command menu" width="480"/>
 
 <br/><br/>
 
-**Agent preset localization** — preset names & descriptions in Chinese (`anchored-standard` → 锚定标准模式（实验）)
+**Permission selector** — `Read Only（只读）` / `Workspace Write（工作区写入）` / `Full access（完全访问）`
 
-<img src="./assets/agent-preset.png" alt="Agent preset localization" width="480"/>
+<img src="./assets/permission.png" alt="Permission selector" width="400"/>
 
 </div>
 
@@ -76,82 +68,69 @@ A **resident** localization plugin that makes the DeepSeek Harness interface spe
 
 ## 🚀 Installation
 
-1. Copy this directory to your DSH profile:
+### Option 1: market / official CLI (recommended)
+
+```powershell
+dsh plugin --profile web-desktop add D:\path\to\dsh-gui-hanhua
+dsh plugin --profile web-desktop add github:XIZRSAMS/dsh-gui-hanhua
+```
+
+The installer reads `dsh.bundle.patch`, adds the package to `dsh.profile.bundles`, and the loader merges the packaged `cordis.patch.yml` (one `insert` row) automatically.
+
+### Option 2: manual copy
+
+1. Copy the directory into the profile `node_modules`:
    ```powershell
-   # Example for the desktop profile:
-   Copy-Item .\dsh-gui-hanhua -Recurse "$env:USERPROFILE\.dsh\profiles\web-desktop\node_modules\"
+   Copy-Item .\dsh-gui-hanhua -Recurse "$env:DSH_HOME\profiles\web-desktop\node_modules"
    ```
-2. Register the plugin in `cordis.patch.yml` (both `web-desktop` and `web` profiles if you use both):
+2. Register the row in `cordis.patch.yml`:
    ```yaml
    - insert:
        - id: gui-hanhua
          name: 'dsh-gui-hanhua'
-         disabled: false
    ```
-3. **Restart DeepSeek Harness** — the plugin loads automatically (resident plugin, no manual run needed).
-4. Open **Settings → GUI汉化设置** to manage everything.
+3. **Restart DeepSeek Harness**.
+4. Open **Settings → GUI汉化设置**.
 
-> 💡 No build step required: the client half is a hand-written bundle — refresh the page after client-side changes; restart after host-side changes.
+Step-by-step install and troubleshooting: **[docs/INSTALLATION.md](./docs/INSTALLATION.md)**.
+
+> ⚠️ Register **once only**: writing both `dsh.profile.bundles` and a user-patch `insert` row triggers `duplicate loader entry id: gui-hanhua` and dsh refuses to start.
 
 ---
 
 ## ⚙️ Configuration
 
-All configuration lives in the `gui-hanhua` section of `settings.yaml`:
+**DSH 0.1.7+ (including 0.2.x / EAC 6.0.1)**: stored in `<DSH_HOME>/profiles/<profile>/cordis.patch.yml`, under the `id: gui-hanhua` entry config section.
 
-| Field | Description |
+| Field | Meaning |
 |---|---|
-| `flags.master` | Master switch (all effects) |
-| `flags.toolCards` | Tool card localization |
-| `flags.pluginList` | Plugin list localization |
-| `flags.commandMenu` | Command menu bilingual descriptions |
-| `flags.persist` | Persist changes to disk |
-| `tools` / `plugins` / `commands` | Translation dictionaries (`zh` / `desc` / `enabled` per entry) |
+| `flags.master` | Master switch |
+| `flags.toolCards` / `pluginList` / `commandMenu` / `agentPreset` | Per-feature switches |
+| `flags.persist` | Persist edits to disk |
+| `tools` / `plugins` / `commands` / `presets` | Dictionaries (`zh` / `desc` / `enabled`) |
 
-You can edit everything from the GUI settings page — search, add, remove, enable/disable entries.
+**≤ 0.1.6**: the `gui-hanhua` section of `settings.yaml` (renamed `settings.yaml.imported` by newer kernels).
 
 ---
 
-## 🧠 Smart Features (AI-powered)
+## 🔧 How it works
 
-The settings page includes two AI-powered buttons that open a **new conversation** and auto-send a task prompt to the Agent:
-
-| Button | What the Agent does |
-|---|---|
-| **自动识别 (Auto-Localize)** | Scans currently installed but un-localized plugins/tools, designs Chinese names & descriptions, writes them into `settings.yaml` — the plugin picks them up immediately |
-| **AI 自检 (Self-Check)** | Inspects registration status, file integrity, config completeness and conflicts; fixes what it can and reports the rest |
-
-> ⚠️ Both features consume **tokens**, and file writes require your in-session approval.
+- **Client** (`client.js`): a hand-written ModuleLoader bundle registering the settings page and the tool / plugin / command views. The settings transport is chosen at runtime: `configForms` → `settingsScope` → in-memory fallback.
+- **Host** (`index.js`): exports a volatile `Config` (namespace = profile entry id `gui-hanhua`), waits for the `settings` service via `ctx.inject`, and localizes commands by wrapping `commands.list()` **in memory** — no kernel file is modified.
+- **Safety first**: every patch is idempotent, failures only warn, and a broken plugin never takes down the rest of the GUI.
 
 ---
 
-## 🔧 How It Works
+## 🧭 Compatibility
 
-- **Client half** (`client.js`): hand-written ModuleLoader bundle — registers settings page, tool-card/plugin-list/command-row slots, and the permission dictionary.
-- **Host half** (`index.js`): registers the `gui-hanhua` settings namespace, persists dictionaries, and injects a read-only bilingual hook into `dsh-commands` (command descriptions) via `vendor/dsh-commands-hanhua.js`.
-- **Safety-first design**: every patch is idempotent, fails silently (logs a warning), and behaves exactly like the original when the plugin is not loaded. The plugin never breaks the GUI even if it errors by itself.
-
----
-
-## ❓ FAQ
-
-- **Cards not localized?** Check the master switch and the corresponding feature switch, and make sure the entry exists in the dictionary and is enabled.
-- **Settings entry missing?** Check `cordis.patch.yml` for `disabled: true` on the `gui-hanhua` row.
-- **Command descriptions not showing?** Make sure the **命令面板汉化** switch is on and the command exists in the `commands` dictionary.
-- **Garbled text?** Usually an encoding issue — run **AI 自检** and let the Agent inspect and fix the affected files.
-
----
-
-## 🤝 Contributing
-
-This project is designed for easy modification:
-
-- All default dictionaries (`DEFAULT_TOOLS` / `DEFAULT_COMMANDS` / `DEFAULT_PLUGINS`) are defined in one place.
-- AI task prompts (`buildAutoPrompt` / `buildSelfCheckPrompt`) are easy to customize.
-- All UI copy lives inline in the client bundle — no external assets required.
-- Deployment is just copy + register; no build step.
-
-Feel free to open issues and pull requests!
+| Kernel | Settings transport | Status |
+| --- | --- | --- |
+| 0.2.0-rc.2 (EAC 6.0.1) | `configForms` + volatile Config | ✅ verified |
+| 0.2.2-rc.5 | same; plugin panel still `settings.plugins.tab` | ✅ verified structurally |
+| 0.2.3-alpha.2 | same; plugin panel renamed `plugins.tab` (both wired) | ✅ verified structurally |
+| 0.1.7 ~ 0.2.0 | `configForms` | ✅ compatible |
+| 0.1.2 ~ 0.1.6 | `ctx.settings.register` + `settings.yaml` | ⚠️ use v1.1.0 + PR #1 patch |
+| ≤ 0.1.1 | same as v1.1.0 | ⚠️ use v1.1.0 |
 
 ---
 
@@ -163,31 +142,21 @@ Feel free to open issues and pull requests!
 
 ## 📝 Changelog
 
-### v1.1.0 (2026-08-19) — Current
+Full history in [CHANGELOG.md](./CHANGELOG.md).
 
-**New features**:
-- **Agent preset localization**: preset names & descriptions shown in Chinese (with a dedicated switch; dictionary maintainable under the `gui-hanhua.presets` section of `settings.yaml`)
-- **AI Auto-Localize / Self-Check now cover Agent presets**: automatically scans `~/.dsh/.agent-presets/` and localizes un-localized presets
-- **Version check & auto-update**: startup/manual comparison against the GitHub repo (old / current / ahead), auto-prompt on new version, then auto-download & overwrite plugin files (with a `.bak` backup before overwrite)
+### v2.0.0 (2026-11-28) — current
 
-**Bug fixes**:
-- Removed the unsupported `z.object().partial()` (which caused plugin load failure and dsh startup crash)
-- Schema construction now has a fallback: any failure degrades to a lenient structure, so the plugin can never crash the GUI again
-- Generalized hard-coded user paths in AI task prompts (privacy fix)
-
-### v1.0.0 (2026-08-18)
-
-**New features**:
-- Tool card / plugin list / command menu / permission selector localization
-- Master switch + per-feature switches + config persistence
-- Visual dictionary editing (search / add / remove / enable-disable / import-export / reset)
-- Smart features: AI Auto-Localize (localizes un-localized plugins) & AI Self-Check (inspects and repairs plugin issues)
-- Resident loading (web-desktop / web dual-profile support)
+- Adapted to DSH 0.2.x and the EAC 6.0.1 package (volatile Config + `configForms`)
+- Lazy schemastery loading (zero runtime dependency)
+- Command localization via an in-memory `commands.list()` wrapper
+- Plugin panel wired to both `settings.plugins.tab` and `plugins.tab`
+- `dsh.bundle.patch` added so market / CLI installs work
+- Version check moved to the GitHub Contents API
 
 <div align="center">
 
-**语言不会是 Agent 的门槛** · Language should never be a barrier for Agents
+**Language should never be a barrier for Agents**
 
-**🚀 More updates are on the way — 还会持续更新的！**
+**🚀 Still being updated!**
 
 </div>

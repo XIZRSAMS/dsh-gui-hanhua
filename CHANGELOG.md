@@ -1,5 +1,65 @@
 # 更新日志 / Changelog
 
+## 版本历史一览
+
+| 版本 | 日期 | 支持的内核 | 一句话 |
+| --- | --- | --- | --- |
+| **v2.0.0** | 2026-11-28 | 0.1.7 ~ 0.2.3（含 EAC 6.0.1 的 0.2.0-rc.2） | 设置模型重写：volatile Config + configForms，修掉「整个 profile 起不来」 |
+| v1.1.0 | 2026-08-19 | ≤ 0.1.1 | Agent 预设汉化、可配置字典、AI 自动识别/自检、版本更新 |
+| v1.0.0 | 2026-08-18 | ≤ 0.1.1 | 首发：工具卡片 / 插件列表 / 命令面板 / 权限选项汉化 |
+
+> ⚠️ v1.x 在 **0.1.2-rc.1 及以后**会导致整个 web profile 加载失败（`settingsNamespace` 导出被移除，
+> 静态 import 直接抛）。0.1.2 ~ 0.1.6 可临时用 PR #1 的字符串命名空间补丁救活；
+> 0.1.7 起设置模型换代（`SettingsForms`），必须用 v2.0.0。
+
+
+## v2.0.0 (2026-11-28)
+
+### 内核适配 / Kernel compatibility
+- **适配 DSH 0.2.x（含 EAC 6.0.1 封装包的 0.2.0-rc.2 内核）**，此前版本在新内核上 host 半区导入即失败
+  （`@deepseek-ai/dsh-settings` 不再导出 `settingsNamespace`，`ctx.settings.register()` 被移除）。
+- **设置通道迁移到 0.1.7+ 的 volatile Config**：host 半区导出带 `.volatile()` 的 schemastery `Config`，
+  命名空间 = profile 条目 id `gui-hanhua`；配置写入 profile 的 `cordis.patch.yml`，
+  不再依赖已被内核弃用的 `settings.yaml`。
+- **client 半区改用 `ctx.configForms`（`getSnapshot/subscribe/set`）**，并对 0.1.7 之前的
+  `ctx.settingsScope` 保留回退，两者都没有时退回内存配置（不影响其它界面）。
+- **schemastery 懒加载**：不再裸 `import` 运行时依赖，按插件目录 / profile / DSH_HOME / 主模块逐级探测，
+  只接受带 `.volatile()` 的构建器 —— 找不到时插件照常工作，只是没有原生设置表单。
+- **settings 服务晚到**：改用 `ctx.inject(["settings"], ...)` 等待服务就绪后再读写默认字典
+  （实测 0.2.0-rc.2 首次 effect 时 `ctx.get("settings")` 为 null）。
+
+### 打包 / Packaging
+- `package.json` 增加 `dsh.bundle.patch`：EAC 6.0.1 的插件市场与 `dsh plugin add` 靠它识别并挂载插件
+  （此前只声明 `dsh.client.platform`，市场装不上）。
+- `cordis.patch.yml` 补上说明，注明 id 与 host 的 `SETTINGS_ENTRY` 必须一致。
+
+### 汉化生效 / Coverage
+- 插件面板槽位双适配：`settings.plugins.tab`（0.1.x~0.2.2）与 `plugins.tab`（0.2.3+）。
+- **命令面板双语改为内存级包装** `commands.list()`：不再往内核 `dsh-commands/lib/index.js` 里写代码，
+  避免 pnpm 硬链接把 store 里的同一 inode 改掉、内核升级覆盖等问题。
+- 版本检查源从 `raw.githubusercontent.com`（多处网络环境被重置）改为 GitHub Contents API。
+- 设置页文案、帮助、AI 提示词全部改为新的配置位置（`cordis.patch.yml` 的 `config:` 段）。
+
+### 修复 / Fixes
+- 修掉"每次启动都重写一遍字典"的问题：读取配置时优先 `describe()` 的合并结果，
+  cordis 传入的默认值只作兜底。
+- 配置写入失败不再静默：`update()` 的拒绝会被捕获并写入日志。
+
+### 关联 / Related
+- 覆盖并取代 PR [#1](https://github.com/XIZRSAMS/dsh-gui-hanhua/pull/1)
+  （tianshan233，2026-09-05，`fix: compatible with DSH 0.1.2-rc.1 (settingsNamespace export removed)`）。
+  该 PR 的做法是把 `settingsNamespace("gui-hanhua")` 换成字符串常量，**只对 0.1.2 ~ 0.1.6 够用**：
+  那时 `SettingsProvider.register(ns, schema)` 仍在，字符串命名空间可以正常注册。
+  从 **0.1.7-rc.1** 起 `register()` 一起被移除（换成 `SettingsForms` + volatile Config），
+  只去掉 import 的补丁只能让 dsh 不再启动失败，插件本身不会工作。v2.0.0 直接按 0.1.7+ 的模型重写。
+- 版本断点（实测各版本 `dsh-settings` 导出）：
+  | 版本 | 导出 | settings 模型 |
+  | --- | --- | --- |
+  | 0.1.1-rc.2 | 含 `settingsNamespace` / `installSettingsSection` | `SettingsProvider.register(ns, schema)` |
+  | 0.1.2-rc.1 | **移除 `settingsNamespace`** | `register(ns, schema)` 仍在（运行时） |
+  | 0.1.7-rc.2 | 换成 `SettingsForms` | 无 `register`，改 volatile Config + `describe/update/mutate` |
+
+
 ## v1.1.0 (2026-08-19)
 
 ### 新功能 / New Features

@@ -1,50 +1,73 @@
 # 配置说明 / Configuration
 
-所有配置保存在 DSH 配置目录下 `settings.yaml` 的 `gui-hanhua` 段，也可在设置页可视化编辑（**设置 → GUI汉化设置**）。
+配置位置随内核版本变化：
 
-## flags（功能开关）
+| 内核 | 位置 | 命名空间 |
+| --- | --- | --- |
+| 0.1.7+（含 0.2.x / EAC 6.0.1） | `<DSH_HOME>/profiles/<profile>/cordis.patch.yml` 中 `id: gui-hanhua` 条目的 `config:` 段 | profile 条目 id `gui-hanhua` |
+| ≤ 0.1.6 | `<DSH_HOME>/settings.yaml` 的 `gui-hanhua` 段（旧路径，0.1.7+ 会被改名） | `gui-hanhua` |
 
-| 字段 | 类型 | 默认 | 说明 |
-|---|---|---|---|
-| `master` | bool | true | 汉化功能总开关 |
-| `toolCards` | bool | true | 工具卡片汉化（对话中 AI 工具调用卡片） |
-| `pluginList` | bool | true | 插件列表汉化（设置 → 插件） |
-| `commandMenu` | bool | true | 命令面板双语说明（命令名保持英文） |
-| `persist` | bool | true | 修改持久化到磁盘 |
+设置页（**设置 → GUI汉化设置**）就是这套数据的可视化编辑器；也可以直接改文件后重启。
 
-## 翻译字典
-
-| 段 | 说明 |
-|---|---|
-| `tools` | 工具名 → 中文（`zh` / `desc` / `enabled`） |
-| `plugins` | 插件名 → 中文 |
-| `commands` | 命令说明 → 中文（命令名保持英文） |
-
-示例：
+## 字段结构
 
 ```yaml
-gui-hanhua:
-  flags:
-    master: true
-    persist: true
-    toolCards: true
-    pluginList: true
-    commandMenu: true
-  tools:
-    read:
-      zh: 读取文件
-      desc: 读取文本文件内容，支持指定起始行与行数。
-      enabled: true
-  plugins: {}
-  commands:
-    plan:
-      zh: 计划
-      desc: 进入或退出计划模式（先规划后执行）。
-      enabled: true
+- id: gui-hanhua
+  config:
+    flags:
+      master: true          # 汉化总开关
+      persist: true         # 修改是否落盘（关闭后仅本次会话生效）
+      toolCards: true       # 对话里的工具调用卡片
+      pluginList: true      # 插件清单
+      commandMenu: true     # 命令面板说明（命令名保持英文）
+      agentPreset: true     # Agent 预设名称与说明
+    tools:                  # 工具字典：工具名 → { zh, desc, enabled }
+      read: { zh: 读取文件, desc: 读取文本文件内容……, enabled: true }
+    plugins: {}             # 插件字典：插件短名 → { zh, desc, enabled }
+    commands: {}            # 命令字典：命令名 → { zh, desc, hint, enabled }
+    presets: {}             # Agent 预设字典：预设 id → { zh, desc, enabled }
+    updateCheck:            # 版本检查状态（host 写入，client 展示）
+      status: current
+      remoteVersion: 2.0.0
+      localVersion: 2.0.0
+      checkedAt: 0
+      message: 已是最新版本
+      trigger: 0            # client 写时间戳 → host 触发检查
+      confirmAt: 0          # client 写时间戳 → host 执行更新
+      confirmVersion: 2.0.0
 ```
 
-## 智能功能
+所有字段在 host 的 `Config` schema 里都标了 `.volatile()`，所以 DSH 会为它们生成可编辑表单；
+client 半区通过 `ctx.configForms.get("gui-hanhua")` 读写同一份文档，写入即落盘到 profile 补丁。
 
-- **自动识别**：点击后打开新对话，AI 自动分析未汉化插件并写入配置。
-- **AI 自检**：点击后打开新对话，AI 检查插件文件/配置/注册状态并修复。
-- ⚠️ 两种功能都会消耗 token；写文件需用户在场授权。
+## 字典条目
+
+```yaml
+tools:
+  <toolName>:
+    zh: 中文显示名        # 为空则回退英文
+    desc: 一句话说明
+    enabled: true        # false 等于这条不生效
+```
+
+- `tools`：工具名就是 `tool.call.toolview` 的 `entryKey`（如 `read` / `pwsh` / `run_code`）。
+- `plugins`：插件短名（去掉 `@scope/` 前缀，如 `dsh-plugin-example`）。
+- `commands`：命令名（不带 `/`）；`hint` 可覆盖参数提示。
+- `presets`：Agent 预设 id（`.agent-presets` 目录名）。
+
+## 数据面板
+
+设置页的「数据」页支持导出/导入整份字典（JSON），以及「恢复默认」。
+
+## AI 智能功能
+
+- **自动识别**：打开一个新对话，把未汉化的插件清单交给 AI，让 AI 生成中文名并写回配置。
+- **AI 自检**：让 AI 检查注册、文件完整性、字典与预设匹配性，并修可自动修的部分。
+
+两者都会消耗 token；AI 写文件需要用户在场授权。
+
+## 命令行汉化是怎么生效的
+
+host 半区在 `commands` 服务就绪后包了一层只读的 `list()`：把字典里的 `desc` / `hint` 替换进
+命令描述。命令名保持英文，执行路径完全不受影响；字典为空或包装失败时原样返回内核结果。
+不修改任何内核文件。
