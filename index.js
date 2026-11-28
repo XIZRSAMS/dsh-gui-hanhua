@@ -1,35 +1,38 @@
 /**
- * dsh-gui-hanhua — GUI可视信息汉化 V1.1（常驻版）Host 半区。
+ * dsh-gui-hanhua — GUI可视信息汉化 V2.0（DSH 0.2.x / EAC 6.0.1 适配版）Host 半区。
  *
- * 以宿主插件形式常驻：应用启动时自动加载，配置经 settings 服务持久化到
- * settings.yaml（与其他插件一致），重启后配置与插件本体都自动恢复。
+ * 机制（按内核版本自动分派，任何一环失败都不会拖垮 dsh 启动）：
+ *   1. 设置载体：
+ *      - DSH 0.1.7+（含 0.2.0-rc.2 / EAC 6）：本模块导出带 .volatile() 的 schemastery
+ *        Config，DSH 把字段投影成设置表单，用户编辑落盘到 profile 的 cordis.patch.yml。
+ *        命名空间 = profile 条目 id（cordis.patch.yml 里的 id: gui-hanhua）。
+ *      - 0.1.7 之前：注册 ctx.settings.register(namespace, schema)，落盘 settings.yaml。
+ *   2. 命令面板双语：直接给 host 进程里的 commands 服务 patch 一个只读 list() 包装
+ *      （内存级，不修改 dsh 安装文件，pnpm 硬链接也不会被污染）。
+ *   3. 命令字典通道：globalThis + DSH_HOME 下的 JSON 文件（跨上下文兜底）。
+ *   4. 版本检查/自动更新：GitHub raw 下载 → 校验 → 备份 → 覆盖部署目录。
  *
- * ============ 开源扩展指南（欢迎二次开发）============
- * 本插件将开源到 GitHub。Host 半区"活代码"集中如下：
- *   1. 默认翻译字典：DEFAULT_TOOLS / DEFAULT_COMMANDS / DEFAULT_PLUGINS（集中定义）。
- *   2. settings 命名空间：NS = settingsNamespace("gui-hanhua")（settings.yaml 的键）。
- *   3. 命令面板双语钩子：ensureCommandsHanhuaPatched（vendor/dsh-commands-hanua.js），
- *      命令名保持英文、描述显示中文（dsh-commands list() 只读钩子 + 文件字典通道）。
- *   4. 权限选项双语：字典经 client 半区写入浏览器全局（__guiHanhuaPermissionDict）。
- *   5. settings 白名单：ensureSettingsNamespaceExposed（vendor/dsh-settings-expose.js）。
- * 修改注意：host 半区修改后需重启应用生效（client 半区刷新页面即可）。
+ * 修改注意：host 半区改动需重启应用；client 半区刷新页面即可。
  */
-import z from "@deepseek-ai/schemastery";
-import { settingsNamespace } from "@deepseek-ai/dsh-settings";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ensureSettingsNamespaceExposed } from "./vendor/dsh-settings-expose.js";
+import os from "node:os";
 import { ensureCommandsHanhuaPatched } from "./vendor/dsh-commands-hanhua.js";
 
 /** Cordis 插件名。 */
 export const name = "gui-hanhua";
-/** 依赖的宿主服务。 */
-export const inject = ["settings", "timer"];
+/** 依赖：timer 用于调度版本检查；settings 是可选服务（运行时探测）。 */
+export const inject = ["timer"];
 
-/** 设置命名空间（settings.yaml 中的键）。 */
-const NS = settingsNamespace("gui-hanhua");
+/** DSH 0.1.7+ 的设置命名空间：等于本插件在 cordis.patch.yml 里的条目 id。 */
+export const SETTINGS_ENTRY = "gui-hanhua";
+/** 旧内核（<=0.1.6）的 settings 命名空间。 */
+export const LEGACY_NAMESPACE = "gui-hanhua";
+const NS = SETTINGS_ENTRY;
+
+const __pluginDir = dirname(fileURLToPath(import.meta.url));
 
 // ================= 默认翻译字典（纯数据，用户可在设置页覆盖） =================
 const DEFAULT_FLAGS = { master: true, persist: true, toolCards: true, pluginList: true, commandMenu: true, agentPreset: true };
@@ -292,67 +295,197 @@ const DEFAULT_PRESETS = {
   "minimal-win": { zh: "极简模式（Windows）", desc: "官方极简模式的 Windows 版：bash 替换为 PowerShell，pwsh + str_replace_editor 双工具。", enabled: true }
 };
 
-// ================= settings schema（磁盘持久化） =================
-const entry = z.object({ zh: z.string(), desc: z.string(), enabled: z.boolean() });
-// schema 构建绝不抛错：模块加载期任何异常都会导致宿主插件加载失败 → dsh 启动崩溃。
-// 注意：schemastery 版本不支持 .partial()（会导致 z.object(...).partial is not a function）。
-let schema;
-try {
-  schema = z.object({
-    flags: z.object({
-      master: z.boolean().default(true),
-      persist: z.boolean().default(true),
-      toolCards: z.boolean().default(true),
-      pluginList: z.boolean().default(true),
-      commandMenu: z.boolean().default(true),
-      agentPreset: z.boolean().default(true)
-    }),
-    tools: z.dict(entry),
-    plugins: z.dict(entry),
-    commands: z.dict(entry),
-    presets: z.dict(entry),
-    // 版本更新检查状态（host 写入；client 读取展示并触发确认）。
-    // 字段全部带默认值：缺失时自动填充，保证任意部分写入都可通过校验。
-    updateCheck: z.object({
-      status: z.string().default(""),
-      remoteVersion: z.string().default(""),
-      localVersion: z.string().default(""),
-      checkedAt: z.number().default(0),
-      message: z.string().default(""),
-      trigger: z.number().default(0),
-      confirmAt: z.number().default(0),
-      confirmVersion: z.string().default("")
-    })
-  });
-} catch (error) {
-  // 兜底：任何 schema 构建失败都退回宽松结构，保证插件始终可加载、GUI 永不因本插件崩溃
-  console.warn("[gui-hanhua] schema 构建失败，使用宽松兜底结构: " + String(error?.message ?? error));
-  schema = z.object({
-    flags: z.object({
-      master: z.boolean().default(true),
-      persist: z.boolean().default(true),
-      toolCards: z.boolean().default(true),
-      pluginList: z.boolean().default(true),
-      commandMenu: z.boolean().default(true),
-      agentPreset: z.boolean().default(true)
-    }),
-    tools: z.dict(entry),
-    plugins: z.dict(entry),
-    commands: z.dict(entry),
-    presets: z.dict(entry)
-  });
+// ================= schemastery 懒加载（零运行时依赖） =================
+// 插件不声明 schemastery 依赖：pnpm 的隔离布局下裸 import 可能解析失败，
+// 而模块加载期抛错会让整个 dsh 启动失败。这里按候选根目录逐个尝试，
+// 只接受带 .volatile() 的构建器（DSH 0.1.7+ 只投影 volatile 字段）。
+const SCHEMA_SPECS = ["@deepseek-ai/schemastery", "schemastery"];
+
+function schemaRoots() {
+  const roots = [];
+  const push = (dir) => { try { if (dir && roots.indexOf(dir) < 0) roots.push(dir); } catch (e) { /* 忽略 */ } };
+  push(__pluginDir);
+  push(join(__pluginDir, ".."));
+  push(join(__pluginDir, "..", ".."));
+  push(join(__pluginDir, "..", "..", ".."));
+  try { if (process.env.DSH_HOME) push(join(process.env.DSH_HOME, "profiles")); } catch (e) { /* 忽略 */ }
+  try { push(join(os.homedir(), ".dsh", "profiles")); } catch (e) { /* 忽略 */ }
+  try { push(process.cwd()); } catch (e) { /* 忽略 */ }
+  try {
+    const req = createRequire(import.meta.url);
+    const settingsEntry = req.resolve("@deepseek-ai/dsh-settings");
+    push(dirname(dirname(dirname(settingsEntry))));
+  } catch (e) { /* 忽略 */ }
+  try {
+    const req = createRequire(import.meta.url);
+    if (req.main && req.main.filename) push(dirname(req.main.filename));
+  } catch (e) { /* 忽略 */ }
+  return roots;
 }
 
-// 构建命令双语字典（命令名保持英文，只映射中文描述/参数提示）
+function asBuilder(mod) {
+  const candidates = [mod, mod && mod.default, mod && mod.z, mod && mod.default && mod.default.default];
+  for (const candidate of candidates) {
+    if (candidate && typeof candidate.object === "function" && typeof candidate.string === "function") return candidate;
+  }
+  return null;
+}
+
+function loadSchemastery() {
+  const req = createRequire(import.meta.url);
+  for (const root of schemaRoots()) {
+    for (const spec of SCHEMA_SPECS) {
+      try {
+        const resolved = req.resolve(spec, { paths: [root] });
+        const z = asBuilder(req(resolved));
+        if (z && typeof z.object({}).volatile === "function") return z;
+      } catch (e) { /* 继续尝试 */ }
+    }
+  }
+  return null;
+}
+
+const FLAG_DEFAULTS = {
+  master: true,
+  persist: true,
+  toolCards: true,
+  pluginList: true,
+  commandMenu: true,
+  agentPreset: true
+};
+
+function buildConfigSchema() {
+  try {
+    const z = loadSchemastery();
+    if (!z) return undefined;
+    const entry = z.object({
+      zh: z.string().default(""),
+      desc: z.string().default(""),
+      enabled: z.boolean().default(true)
+    });
+    const root = z.object({
+      flags: z.object({
+        master: z.boolean().default(true),
+        persist: z.boolean().default(true),
+        toolCards: z.boolean().default(true),
+        pluginList: z.boolean().default(true),
+        commandMenu: z.boolean().default(true),
+        agentPreset: z.boolean().default(true)
+      }).default({}),
+      tools: z.dict(entry).default({}),
+      plugins: z.dict(entry).default({}),
+      commands: z.dict(entry).default({}),
+      presets: z.dict(entry).default({}),
+      updateCheck: z.object({
+        status: z.string().default(""),
+        remoteVersion: z.string().default(""),
+        localVersion: z.string().default(""),
+        checkedAt: z.number().default(0),
+        message: z.string().default(""),
+        trigger: z.number().default(0),
+        confirmAt: z.number().default(0),
+        confirmVersion: z.string().default("")
+      }).default({})
+    });
+    return root.volatile();
+  } catch (error) {
+    console.warn("[gui-hanhua] Config schema 构建失败（本插件将没有原生设置表单，其余功能不受影响）: " + String(error && error.message ? error.message : error));
+    return undefined;
+  }
+}
+
+/**
+ * DSH 0.1.7+ 读取的插件配置 schema。
+ * 只含 volatile 字段，DSH 会据此给本条目渲染设置页。
+ */
+export const Config = buildConfigSchema();
+
+// ================= 配置读写（跨内核版本） =================
+
+/** 读取当前配置文档。优先 cordis 传入的 config，再查 describe()，最后回退旧内核 get()。 */
+function readDoc(ctx, config) {
+  // 顺序很重要：describe() 给的是「编制层 + 用户层」合并后的真实值；
+  // cordis 传进来的 config 可能只是 schema 默认值（不含用户写入），
+  // 先看它会导致每次启动都误判"字典为空"而重写一遍 profile 补丁。
+  try {
+    const forms = ctx.get("settings");
+    if (forms && typeof forms.describe === "function") {
+      const rows = forms.describe();
+      if (Array.isArray(rows)) {
+        const row = rows.find((item) => item && item.ns === SETTINGS_ENTRY);
+        if (row && row.value && typeof row.value === "object") return row.value;
+      }
+    }
+    if (forms && typeof forms.get === "function") {
+      const legacy = forms.get(SETTINGS_ENTRY);
+      if (legacy && typeof legacy === "object") return legacy;
+    }
+  } catch (e) { /* 忽略 */ }
+  if (config && typeof config === "object") return config;
+  return {};
+}
+
+/** 写入配置文档（0.1.7+ 写 profile 补丁的用户层，旧内核写 settings.yaml）。 */
+function writeDoc(ctx, patch) {
+  try {
+    const forms = ctx.get("settings");
+    if (!forms || typeof forms.update !== "function") {
+      console.warn("[gui-hanhua] settings 服务不可写（keys=" + String(forms ? Object.keys(forms).slice(0, 12).join(",") : "null") + "）");
+      return Promise.resolve();
+    }
+    const fields = Object.keys(patch || {}).join(",");
+    return Promise.resolve(forms.update(SETTINGS_ENTRY, patch)).then(
+      (value) => { console.log("[gui-hanhua] 配置已写入: " + fields); return value; },
+      (error) => { console.warn("[gui-hanhua] 配置写入被拒绝(" + fields + "): " + String(error && error.message ? error.message : error)); }
+    );
+  } catch (error) {
+    console.warn("[gui-hanhua] 写入配置失败: " + String(error && error.message ? error.message : error));
+  }
+  return Promise.resolve();
+}
+
+/** 归一化文档：任何字段缺失都用内置默认补齐。 */
+function normalizeDoc(doc, useDefaults) {
+  const source = doc && typeof doc === "object" ? doc : {};
+  const pick = (value, fallback) => (value && typeof value === "object" && !Array.isArray(value) ? value : (useDefaults ? fallback : {}));
+  const flags = Object.assign({}, useDefaults ? FLAG_DEFAULTS : {}, source.flags && typeof source.flags === "object" ? source.flags : {});
+  return {
+    flags,
+    tools: pick(source.tools, DEFAULT_TOOLS),
+    plugins: pick(source.plugins, DEFAULT_PLUGINS),
+    commands: pick(source.commands, DEFAULT_COMMANDS),
+    presets: pick(source.presets, DEFAULT_PRESETS),
+    updateCheck: source.updateCheck && typeof source.updateCheck === "object" ? source.updateCheck : {}
+  };
+}
+
+// ================= 命令面板字典通道 =================
+
+/** 命令字典文件：放在 DSH_HOME 的 cache 下（跨进程可读，且不写插件安装目录）。 */
+function commandDictPath() {
+  const bases = [];
+  try { if (process.env.DSH_HOME) bases.push(join(process.env.DSH_HOME, "cache")); } catch (e) { /* 忽略 */ }
+  try { bases.push(join(os.homedir(), ".dsh", "cache")); } catch (e) { /* 忽略 */ }
+  try { bases.push(os.tmpdir()); } catch (e) { /* 忽略 */ }
+  for (const base of bases) {
+    try {
+      mkdirSync(base, { recursive: true });
+      return join(base, "gui-hanhua-command-dict.json");
+    } catch (e) { /* 换下一个 */ }
+  }
+  return "";
+}
+
 function buildCommandDict(commands) {
   const dict = {};
   if (commands && typeof commands === "object" && !Array.isArray(commands)) {
-    for (const name of Object.keys(commands)) {
-      const e = commands[name];
-      if (e && typeof e === "object" && e.enabled !== false) {
-        dict[name] = {
-          desc: typeof e.desc === "string" ? e.desc : "",
-          hint: typeof e.hint === "string" ? e.hint : "",
+    for (const key of Object.keys(commands)) {
+      const item = commands[key];
+      if (item && typeof item === "object" && item.enabled !== false) {
+        dict[key] = {
+          desc: typeof item.desc === "string" ? item.desc : "",
+          hint: typeof item.hint === "string" ? item.hint : "",
+          zh: typeof item.zh === "string" ? item.zh : "",
           enabled: true
         };
       }
@@ -361,189 +494,224 @@ function buildCommandDict(commands) {
   return dict;
 }
 
-// 命令字典文件（profiles 根目录，patch 钩子经注入的读取函数读取）
-// 插件位于 profiles/<profile>/node_modules/dsh-gui-hanhua/ → 向上三级即 profiles 根
-const __pluginDir = dirname(fileURLToPath(import.meta.url));
-const COMMAND_DICT_FILE = join(__pluginDir, "..", "..", "..", "gui-hanhua-command-dict.json");
-
 // ================= 版本检查与自动更新 =================
-// 数据源：GitHub 仓库 raw 文件；版本号以仓库 package.json 的 version 为准。
-// 发布流程：修改代码 → 提升 package.json 的 version → 推送 GitHub → 用户端自动识别并更新。
-const UPDATE_SOURCE = "https://raw.githubusercontent.com/XIZRSAMS/dsh-gui-hanhua/main";
-const UPDATE_FILES = ["client.js", "index.js", "package.json", "vendor/dsh-commands-hanhua.js", "vendor/dsh-settings-expose.js"];
+const UPDATE_API = "https://api.github.com/repos/XIZRSAMS/dsh-gui-hanhua/contents/";
+const UPDATE_REF = "main";
+const UPDATE_FILES = ["client.js", "index.js", "package.json", "vendor/dsh-commands-hanhua.js", "cordis.patch.yml"];
 const PROFILES_ROOT = join(__pluginDir, "..", "..", "..");
-const PROFILE_TARGETS = ["web-desktop", "web"].map((p) => join(PROFILES_ROOT, p, "node_modules", "dsh-gui-hanhua"));
+const PROFILE_TARGETS = ["web-desktop", "web"].map((profile) => join(PROFILES_ROOT, profile, "node_modules", "dsh-gui-hanhua"));
 
-// 本地版本（读部署目录的 package.json，与 GitHub 仓库同步维护）
 function readLocalVersion() {
   try {
     const pkg = JSON.parse(readFileSync(join(__pluginDir, "package.json"), "utf8"));
     return typeof pkg.version === "string" && pkg.version ? pkg.version : "0.0.0";
-  } catch { return "0.0.0"; }
+  } catch (e) { return "0.0.0"; }
 }
-// semver 比较：a<b → -1；a>b → 1；相等 → 0
+
 function compareVersions(a, b) {
-  const pa = String(a || "0").split(".").map(Number);
-  const pb = String(b || "0").split(".").map(Number);
-  const len = Math.max(pa.length, pb.length);
-  for (let i = 0; i < len; i++) {
-    const x = pa[i] || 0, y = pb[i] || 0;
+  const parse = (value) => String(value || "0").split(/[.-]/).map((piece) => {
+    const num = Number(piece);
+    return Number.isFinite(num) ? num : 0;
+  });
+  const left = parse(a);
+  const right = parse(b);
+  const len = Math.max(left.length, right.length);
+  for (let i = 0; i < len; i += 1) {
+    const x = left[i] || 0;
+    const y = right[i] || 0;
     if (x < y) return -1;
     if (x > y) return 1;
   }
   return 0;
 }
-// 下载 GitHub raw 文件（文本）
+
+// 走 GitHub Contents API：raw.githubusercontent.com 在部分网络环境会被重置，
+// api.github.com 通常可达；返回内容是 base64，解码后即原始文本。
 async function downloadRaw(path) {
-  const res = await fetch(UPDATE_SOURCE + "/" + path);
-  if (!res.ok) throw new Error("下载 " + path + " 失败: HTTP " + res.status);
-  const text = await res.text();
+  const url = UPDATE_API + path.split("/").map(encodeURIComponent).join("/") + "?ref=" + UPDATE_REF;
+  const response = await fetch(url, {
+    headers: {
+      "Accept": "application/vnd.github+json",
+      "User-Agent": "dsh-gui-hanhua-updater"
+    }
+  });
+  if (!response.ok) throw new Error("下载 " + path + " 失败: HTTP " + response.status);
+  const payload = await response.json();
+  if (!payload || typeof payload.content !== "string") throw new Error("内容格式异常: " + path);
+  const text = Buffer.from(payload.content, "base64").toString("utf8");
   if (!text || text.length < 100) throw new Error("下载内容为空: " + path);
   return text;
 }
-// 检查更新：对比远程版本，把状态写入 settings（client 读取展示）
+
 async function checkForUpdate(ctx) {
+  let status = "check-failed";
+  let message = "";
+  let remote = "";
+  const local = readLocalVersion();
   try {
-    const pkgText = await downloadRaw("package.json");
-    const pkg = JSON.parse(pkgText);
-    const remote = typeof pkg.version === "string" ? pkg.version : "0.0.0";
-    const local = readLocalVersion();
+    const text = await downloadRaw("package.json");
+    const pkg = JSON.parse(text);
+    remote = typeof pkg.version === "string" ? pkg.version : "0.0.0";
     const cmp = compareVersions(local, remote);
-    const status = cmp < 0 ? "update-available" : cmp > 0 ? "ahead" : "current";
-    await ctx.settings.update(NS, {
-      updateCheck: {
-        status, remoteVersion: remote, localVersion: local, checkedAt: Date.now(),
-        message: cmp < 0 ? "发现新版本" : cmp > 0 ? "本地版本领先于仓库" : "已是最新版本"
-      }
-    });
+    status = cmp < 0 ? "update-available" : cmp > 0 ? "ahead" : "current";
+    message = cmp < 0 ? "发现新版本" : cmp > 0 ? "本地版本领先于仓库" : "已是最新版本";
   } catch (error) {
-    await ctx.settings.update(NS, {
-      updateCheck: { status: "check-failed", checkedAt: Date.now(), message: String(error?.message ?? error) }
-    });
+    message = String(error && error.message ? error.message : error);
   }
+  await writeDoc(ctx, {
+    updateCheck: { status, remoteVersion: remote, localVersion: local, checkedAt: Date.now(), message }
+  });
 }
-// 执行更新：下载全部运行文件 → 校验 → 备份 → 覆盖两个 profile
+
 async function performUpdate(ctx, targetVersion) {
   try {
-    await ctx.settings.update(NS, {
-      updateCheck: { status: "updating", remoteVersion: targetVersion, localVersion: readLocalVersion(), checkedAt: Date.now(), message: "正在下载并应用更新…" }
+    await writeDoc(ctx, {
+      updateCheck: { status: "updating", remoteVersion: String(targetVersion || ""), localVersion: readLocalVersion(), checkedAt: Date.now(), message: "正在下载并应用更新…" }
     });
     const downloads = {};
-    for (const f of UPDATE_FILES) downloads[f] = await downloadRaw(f);
-    // 校验：package.json 可解析且带 version；核心文件有足够内容
+    for (const file of UPDATE_FILES) downloads[file] = await downloadRaw(file);
     const pkg = JSON.parse(downloads["package.json"]);
     if (!pkg.version) throw new Error("远程 package.json 缺少 version 字段");
     if (downloads["client.js"].length < 1000 || downloads["index.js"].length < 1000) throw new Error("核心文件下载不完整");
-    // 备份 + 覆盖两个 profile
     let covered = 0;
     for (const base of PROFILE_TARGETS) {
       if (!existsSync(base)) continue;
-      for (const f of UPDATE_FILES) {
-        const full = join(base, f);
-        try { if (existsSync(full)) copyFileSync(full, full + ".bak"); } catch { /* 备份失败不阻断 */ }
+      for (const file of UPDATE_FILES) {
+        const full = join(base, file);
+        try { if (existsSync(full)) writeFileSync(full + ".bak", readFileSync(full)); } catch (e) { /* 备份失败不阻断 */ }
         mkdirSync(dirname(full), { recursive: true });
-        writeFileSync(full, downloads[f], "utf8");
+        writeFileSync(full, downloads[file], "utf8");
       }
-      covered++;
+      covered += 1;
     }
-    if (covered === 0) throw new Error("未找到可更新的部署目录（两个 profile 均不存在）");
-    await ctx.settings.update(NS, {
-      updateCheck: {
-        status: "updated", remoteVersion: pkg.version, localVersion: pkg.version, checkedAt: Date.now(),
-        message: "更新完成（v" + pkg.version + "），请重启应用生效"
-      }
+    if (covered === 0) throw new Error("未找到可更新的部署目录（web-desktop / web 均不存在）");
+    await writeDoc(ctx, {
+      updateCheck: { status: "updated", remoteVersion: pkg.version, localVersion: pkg.version, checkedAt: Date.now(), message: "更新完成（v" + pkg.version + "），请重启应用生效" }
     });
   } catch (error) {
-    await ctx.settings.update(NS, {
-      updateCheck: { status: "update-failed", checkedAt: Date.now(), message: "更新失败：" + String(error?.message ?? error) }
+    await writeDoc(ctx, {
+      updateCheck: { status: "update-failed", checkedAt: Date.now(), message: "更新失败：" + String(error && error.message ? error.message : error) }
     });
   }
 }
 
-// 首次读取时写入默认字典（settings 文档为空时）
-export function apply(ctx) {
-  const reg = ctx.settings.register(NS, schema);
-  ensureSettingsNamespaceExposed(ctx, "gui-hanhua", ctx.logger);
-  // 命令面板汉化钩子（幂等 patch dsh-commands；失败只告警，不影响其他汉化）
-  ensureCommandsHanhuaPatched(ctx, ctx.logger);
-  // 命令汉化字典经「文件 + 注入读取函数」通道提供给 dsh-commands 的 patch 钩子：
-  // 插件与 dsh-commands 可能不在同一加载上下文（4.1 桌面版），文件通道跨进程可靠。
+// ================= 插件入口 =================
+
+function logWarn(ctx, message) {
+  try { if (ctx.logger && typeof ctx.logger.warn === "function") ctx.logger.warn(message); } catch (e) { /* 忽略 */ }
+}
+
+export function apply(ctx, config) {
+  const dictFile = commandDictPath();
+  let lastTrigger = 0;
+  let lastConfirmAt = 0;
+
   const refreshCommandDict = function () {
     try {
-      const doc = ctx.settings.get(NS) ?? {};
-      // 「命令面板汉化」开关：关闭时字典置空（钩子读到空 → 保持英文原样）
-      const flags = (doc.flags && typeof doc.flags === "object") ? doc.flags : {};
-      const commandMenuOn = flags.commandMenu !== false;
+      const doc = normalizeDoc(readDoc(ctx, config), false);
+      const commandMenuOn = doc.flags.commandMenu !== false && doc.flags.master !== false;
       const dict = commandMenuOn ? buildCommandDict(doc.commands) : {};
-      // 1) 内存字典（兼容同上下文）
       globalThis.__guiHanhuaCommandDict = dict;
-      // 2) 字典文件 + 读取函数（跨上下文）
-      globalThis.__guiHanhuaDictFile = COMMAND_DICT_FILE;
-      if (typeof globalThis.__guiHanhuaReadDict !== "function") {
-        const readRequire = createRequire(import.meta.url);
-        globalThis.__guiHanhuaReadDict = function (file) {
-          try {
-            const fs = readRequire("node:fs");
-            const st = fs.statSync(file);
-            const cached = globalThis.__guiHanhuaDictCache;
-            if (cached && cached.file === file && cached.mtime === st.mtimeMs) return cached.dict;
-            const dict = JSON.parse(fs.readFileSync(file, "utf8"));
-            globalThis.__guiHanhuaDictCache = { file, mtime: st.mtimeMs, dict };
-            return dict;
-          } catch (e) { return undefined; }
-        };
-      }
-      try {
-        writeFileSync(COMMAND_DICT_FILE, JSON.stringify(dict), "utf8");
-      } catch (error) {
-        ctx.logger.warn?.("[gui-hanhua] 命令字典文件写入失败: " + String(error?.message ?? error));
+      if (dictFile) {
+        globalThis.__guiHanhuaDictFile = dictFile;
+        if (typeof globalThis.__guiHanhuaReadDict !== "function") {
+          globalThis.__guiHanhuaReadDict = function (file) {
+            try {
+              const stat = readFileSync;
+              const raw = stat(file, "utf8");
+              return JSON.parse(raw);
+            } catch (e) { return undefined; }
+          };
+        }
+        try { writeFileSync(dictFile, JSON.stringify(dict), "utf8"); } catch (e) { /* 忽略 */ }
       }
     } catch (error) {
-      ctx.logger.warn?.("[gui-hanhua] 刷新命令字典失败: " + String(error?.message ?? error));
+      logWarn(ctx, "[gui-hanhua] 刷新命令字典失败: " + String(error && error.message ? error.message : error));
     }
   };
-  refreshCommandDict();
-  // 版本更新联动：client 写 updateCheck.trigger（请求检查）或 confirmAt/confirmVersion（确认更新）时处理
-  let lastTrigger = 0, lastConfirmAt = 0;
+
   const handleUpdateCheck = function () {
     try {
-      const doc = ctx.settings.get(NS) ?? {};
-      const uc = (doc.updateCheck && typeof doc.updateCheck === "object") ? doc.updateCheck : {};
-      if (typeof uc.trigger === "number" && uc.trigger > 0 && uc.trigger !== lastTrigger) {
-        lastTrigger = uc.trigger;
+      const doc = normalizeDoc(readDoc(ctx, config), false);
+      const check = doc.updateCheck;
+      if (typeof check.trigger === "number" && check.trigger > 0 && check.trigger !== lastTrigger) {
+        lastTrigger = check.trigger;
         checkForUpdate(ctx);
       }
-      if (typeof uc.confirmAt === "number" && uc.confirmAt > 0 && uc.confirmAt !== lastConfirmAt) {
-        lastConfirmAt = uc.confirmAt;
-        if (typeof uc.confirmVersion === "string" && uc.confirmVersion) performUpdate(ctx, uc.confirmVersion);
+      if (typeof check.confirmAt === "number" && check.confirmAt > 0 && check.confirmAt !== lastConfirmAt) {
+        lastConfirmAt = check.confirmAt;
+        if (typeof check.confirmVersion === "string" && check.confirmVersion) performUpdate(ctx, check.confirmVersion);
       }
-    } catch (e) { ctx.logger.warn?.("[gui-hanhua] 更新检查处理失败: " + String(e?.message ?? e)); }
+    } catch (error) {
+      logWarn(ctx, "[gui-hanhua] 更新检查处理失败: " + String(error && error.message ? error.message : error));
+    }
   };
-  reg.watch(function () { refreshCommandDict(); handleUpdateCheck(); });
-  // 初始化用 promise 链（不返回 Promise 作为 disposer），任何失败只告警，绝不抛给框架
-  ctx.effect(function () {
+
+  // 1) 命令面板双语：内存级 patch commands 服务（服务晚于插件挂载时必须走 ctx.inject）
+  try {
+    ctx.inject(["commands"], () => {
+      try { ensureCommandsHanhuaPatched(ctx, ctx.logger); } catch (error) {
+        logWarn(ctx, "[gui-hanhua] commands 双语化失败: " + String(error && error.message ? error.message : error));
+      }
+    });
+  } catch (error) {
+    logWarn(ctx, "[gui-hanhua] commands 注入调度失败: " + String(error && error.message ? error.message : error));
+  }
+
+  // 2) settings 服务可能晚于本插件挂载（实测 0.2.0-rc.2 首次 effect 时 ctx.get("settings")
+  //    返回 null）→ 用 ctx.inject 等到它就绪后再读文档、写默认字典、订阅变化。
+  const bootstrap = function () {
+    refreshCommandDict();
+
+    // 配置文档变化 → 刷新命令字典与更新意图
+    try {
+      const off = ctx.on("settings/document-updated", function (ns) {
+        if (ns === SETTINGS_ENTRY || ns === undefined || ns === null) {
+          refreshCommandDict();
+          handleUpdateCheck();
+        }
+      });
+      if (typeof off === "function") ctx.effect(function () { return off; }, "gui-hanhua: settings subscription");
+    } catch (error) {
+      logWarn(ctx, "[gui-hanhua] 配置订阅失败（将只在启动时同步一次）: " + String(error && error.message ? error.message : error));
+    }
+
+    // 首次启动写入默认字典（仅在字典为空时写，避免每次启动都改 profile 补丁）
     Promise.resolve()
       .then(function () {
-        const doc = ctx.settings.get(NS) ?? {};
-        // 防御：doc 的任何字段缺失/为空都用默认值补齐，最终写入完整结构
-        const flags = (doc.flags && typeof doc.flags === "object") ? doc.flags : DEFAULT_FLAGS;
-        const tools = (doc.tools && typeof doc.tools === "object" && Object.keys(doc.tools).length > 0) ? doc.tools : DEFAULT_TOOLS;
-        const plugins = (doc.plugins && typeof doc.plugins === "object" && Object.keys(doc.plugins).length > 0) ? doc.plugins : DEFAULT_PLUGINS;
-        const commands = (doc.commands && typeof doc.commands === "object" && Object.keys(doc.commands).length > 0) ? doc.commands : DEFAULT_COMMANDS;
-        const presets = (doc.presets && typeof doc.presets === "object" && Object.keys(doc.presets).length > 0) ? doc.presets : DEFAULT_PRESETS;
-        return ctx.settings.update(NS, {
-          flags: { master: true, persist: true, toolCards: true, pluginList: true, commandMenu: true, agentPreset: true, ...flags },
-          tools, plugins, commands, presets
+        const doc = normalizeDoc(readDoc(ctx, config), false);
+        const toolsEmpty = !doc.tools || Object.keys(doc.tools).length === 0;
+        const pluginsEmpty = !doc.plugins || Object.keys(doc.plugins).length === 0;
+        const commandsEmpty = !doc.commands || Object.keys(doc.commands).length === 0;
+        if (!toolsEmpty && !pluginsEmpty && !commandsEmpty) return null;
+        return writeDoc(ctx, {
+          flags: Object.assign({}, FLAG_DEFAULTS, doc.flags || {}),
+          tools: toolsEmpty ? DEFAULT_TOOLS : doc.tools,
+          plugins: pluginsEmpty ? DEFAULT_PLUGINS : doc.plugins,
+          commands: commandsEmpty ? DEFAULT_COMMANDS : doc.commands,
+          presets: doc.presets && Object.keys(doc.presets).length > 0 ? doc.presets : DEFAULT_PRESETS
         });
       })
+      .then(function () { refreshCommandDict(); })
       .catch(function (error) {
-        ctx.logger.warn?.("[gui-hanhua] 初始化默认配置失败: " + String(error?.message ?? error));
+        logWarn(ctx, "[gui-hanhua] 初始化默认配置失败: " + String(error && error.message ? error.message : error));
       });
-    // 启动后自动检查一次更新（延迟等待 settings 就绪；失败仅告警不影响启动）
-    try {
-      ctx.effect(function () {
-        return ctx.timeout(function () { checkForUpdate(ctx); }, 6000);
-      }, "gui-hanhua: 启动版本检查");
-    } catch (e) { ctx.logger.warn?.("[gui-hanhua] 启动版本检查调度失败: " + String(e?.message ?? e)); }
-  }, "gui-hanhua: 默认配置初始化");
+  };
+
+  try {
+    ctx.inject(["settings"], function () { bootstrap(); });
+  } catch (error) {
+    // 没有注入机制的老内核：直接执行（settings 由 readDoc/writeDoc 自身兜底）
+    logWarn(ctx, "[gui-hanhua] settings 注入调度失败，直接初始化: " + String(error && error.message ? error.message : error));
+    bootstrap();
+  }
+
+  // 4) 启动 6 秒后自动检查一次版本（失败只告警）
+  try {
+    ctx.effect(function () {
+      return ctx.timeout(function () { checkForUpdate(ctx); }, 6000);
+    }, "gui-hanhua: 启动版本检查");
+  } catch (error) {
+    logWarn(ctx, "[gui-hanhua] 启动版本检查调度失败: " + String(error && error.message ? error.message : error));
+  }
 }

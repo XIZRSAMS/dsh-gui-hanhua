@@ -1,105 +1,90 @@
 /**
- * dsh-commands catalog 双语化钩子（幂等 patch）。
+ * dsh-commands 命令面板双语化钩子（内存级 patch，绝不修改 dsh 安装文件）。
  *
  * 双语策略：命令名保持英文（执行路径零风险），描述/参数提示汉化为中文。
- * 在 dsh-commands/lib/index.js 的 `list(agent)` 注入只读钩子：
- * 返回前经 globalThis.__guiHanhuaReadDict(globalThis.__guiHanhuaDictFile)
- * 读取命令字典（由插件启动时注入的读取函数，含 mtime 缓存），
- * 把每个命令 descriptor 的 description（及 input.hint）换成中文。
  *
- * 为什么不用 globalThis 直接传字典：宿主插件与 dsh-commands 的加载上下文
- * 可能不同（4.1 桌面版），且 patch 生效需要一次重启；文件通道跨进程、
- * 跨时序可靠——插件把字典写入 profiles 根目录 JSON 并注入读取函数，
- * 本钩子只调函数拿结果，字典缺失/为空时行为完全原样。
+ * 为什么不再改文件：
+ *   旧实现往 dsh-commands/lib/index.js 里注入代码。pnpm 用硬链接落盘，
+ *   写 node_modules 会连带改掉 store 里的同一 inode，影响其它 profile；
+ *   内核升级也会覆盖。这里改为给 host 进程里的 commands 服务实例包一层
+ *   只读 list()：remote 通道按方法名调用，所以实例方法替换即可生效。
  *
  * 安全设计：
- *  - 钩子只读；读取函数/文件不存在 → 行为与原版完全一致；
- *  - patch 幂等（标记注释），重复启动不重复注入；
- *  - dsh 更新会覆盖源文件，插件下次启动重新 patch（与 dsh-settings-expose 同模式）；
- *  - 任何失败只告警，绝不抛给框架。
+ *  - 只读包装：字典缺失/为空/任何异常都原样返回内核结果；
+ *  - 幂等：服务实例上打标记，重复加载不会叠加包装；
+ *  - 命令服务晚于插件挂载时由 ctx.inject(["commands"]) 调度；
+ *  - 失败只告警，绝不抛给框架。
  */
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
-import { dirname, join, sep } from "node:path";
 
-const MARK_START = "/* __gui_hanhua_catalog_patch__ */";
-const MARK_END = "/* __gui_hanhua_catalog_patch_end__ */";
+const MARK = "__guiHanhuaCommandPatched";
 
-/** list(): 双语化分支（插在 return 之前；name 保持英文，只换 description/hint）。 */
-const LIST_INJECT = `\t\t\t${MARK_START}
-\t\t\tconst __ghRead = globalThis && globalThis.__guiHanhuaReadDict;
-\t\t\tconst __ghFile = globalThis && globalThis.__guiHanhuaDictFile;
-\t\t\tconst __dict = typeof __ghRead === "function" && typeof __ghFile === "string" ? __ghRead(__ghFile) : undefined;
-\t\t\tif (__dict && typeof __dict === "object") {
-\t\t\t\treturn Object.freeze([...this.view(agent).values()].map((command) => {
-\t\t\t\t\tconst d = command.descriptor;
-\t\t\t\t\tconst e = __dict[d.name];
-\t\t\t\t\tif (e && e.enabled !== false && (typeof e.desc === "string" && e.desc || typeof e.hint === "string" && e.hint)) {
-\t\t\t\t\t\tconst out = { name: d.name, description: typeof e.desc === "string" && e.desc ? e.desc : d.description };
-\t\t\t\t\t\tif (d.input !== void 0) out.input = Object.freeze({ hint: typeof e.hint === "string" && e.hint ? e.hint : d.input.hint });
-\t\t\t\t\t\treturn Object.freeze(out);
-\t\t\t\t\t}
-\t\t\t\t\treturn d;
-\t\t\t\t}).sort((left, right) => left.name < right.name ? -1 : 1));
-\t\t\t}
-\t\t\t${MARK_END}
-\t\t\treturn Object.freeze([...this.view(agent).values()].map((command) => command.descriptor).sort((left, right) => left.name < right.name ? -1 : 1));`;
-
-/**
- * 幂等注入 dsh-commands 双语化钩子。失败只告警。
- * @param {import("cordis").Context} ctx
- * @param {{info?: Function, warn?: Function}} logger - dsh logger。
- */
-export function ensureCommandsHanhuaPatched(ctx, logger) {
-  void ctx;
+/** 取字典：同上下文用 globalThis 对象，跨上下文用注入的读取函数 + JSON 文件。 */
+function readDict() {
   try {
-    const target = findCommandsIndex();
-    if (!target) {
-      logger?.warn?.("[gui-hanhua] could not locate dsh-commands/lib/index.js; 命令面板双语化未启用（不影响其他汉化）");
-      return;
+    const inMemory = globalThis.__guiHanhuaCommandDict;
+    if (inMemory && typeof inMemory === "object" && Object.keys(inMemory).length > 0) return inMemory;
+  } catch (e) { /* 忽略 */ }
+  try {
+    const read = globalThis.__guiHanhuaReadDict;
+    const file = globalThis.__guiHanhuaDictFile;
+    if (typeof read === "function" && typeof file === "string") {
+      const dict = read(file);
+      if (dict && typeof dict === "object") return dict;
     }
-    let src;
-    try {
-      src = readFileSync(target, "utf8");
-    } catch (error) {
-      logger?.warn?.(`[gui-hanhua] cannot read ${target}: ${String(error)}`);
-      return;
-    }
-    if (src.includes(MARK_START)) return; // 已 patch，幂等
-
-    // --- list(): 双语化分支 ---
-    const listRe = /list\(agent\)\s*\{\s*return Object\.freeze\(\[\.\.\.this\.view\(agent\)\.values\(\)\]\.map\(\(command\) => command\.descriptor\)\.sort\(\(left, right\) => left\.name < right\.name \? -1 : 1\)\);/;
-    if (!listRe.test(src)) {
-      logger?.warn?.("[gui-hanhua] dsh-commands list() pattern not found; 命令面板双语化跳过（不影响其他汉化）");
-      return;
-    }
-    src = src.replace(listRe, (match) => {
-      const indent = match.match(/^(\s*)list\(/)?.[1] ?? "\t\t\t";
-      return `${indent}list(agent) {\n${LIST_INJECT.replace(/\n\t\t\t/g, "\n" + indent)}`;
-    });
-
-    writeFileSync(target, src, "utf8");
-    logger?.info?.("[gui-hanhua] dsh-commands 命令面板双语化钩子已注入（重启后生效）");
-  } catch (error) {
-    logger?.warn?.(`[gui-hanhua] dsh-commands patch failed: ${String(error)}`);
-  }
+  } catch (e) { /* 忽略 */ }
+  return null;
 }
 
-function findCommandsIndex() {
-  // 1) host 进程已加载 dsh-commands：从 CommonJS 模块缓存读真实路径
+/** 复刻 descriptor 的不可变形状，只替换 description / input.hint。 */
+function localize(command, entry) {
+  if (!entry || entry.enabled === false) return command;
+  const description = typeof entry.desc === "string" && entry.desc ? entry.desc : command.description;
+  const hint = typeof entry.hint === "string" && entry.hint ? entry.hint : undefined;
+  const input = command.input === undefined
+    ? undefined
+    : Object.freeze(Object.assign({}, command.input, hint ? { hint } : {}));
+  if (description === command.description && input === command.input) return command;
+  const next = { name: command.name, description };
+  if (input !== undefined) next.input = input;
+  return Object.freeze(next);
+}
+
+/**
+ * 幂等包装 commands 服务的 list()。
+ * @param {import("cordis").Context} ctx
+ * @param {{info?: Function, warn?: Function}} logger
+ * @returns {boolean} 是否已生效（或此前已生效）
+ */
+export function ensureCommandsHanhuaPatched(ctx, logger) {
   try {
-    const Module = createRequire(import.meta.url)("module");
-    const cache = Module._cache ?? {};
-    for (const key of Object.keys(cache)) {
-      if (key.includes(`${sep}dsh-commands${sep}`) && key.endsWith(`${sep}index.js`)) return key;
+    let service = null;
+    try { service = typeof ctx.get === "function" ? ctx.get("commands") : ctx.commands; } catch (e) { service = null; }
+    if (!service || typeof service.list !== "function") {
+      logger?.warn?.("[gui-hanhua] commands 服务不可用，命令面板双语化跳过（不影响其他汉化）");
+      return false;
     }
-  } catch { /* fall through */ }
-  // 2) 回退：与 dsh-settings 同级目录探测
-  try {
-    const require = createRequire(import.meta.url);
-    const settingsEntry = require.resolve("@deepseek-ai/dsh-settings");
-    const candidate = join(dirname(dirname(dirname(settingsEntry))), "dsh-commands", "lib", "index.js");
-    if (existsSync(candidate)) return candidate;
-  } catch { /* fall through */ }
-  return "";
+    if (service[MARK]) return true;
+    const original = service.list.bind(service);
+    service.list = function (agent) {
+      const rows = original(agent);
+      try {
+        const dict = readDict();
+        if (!dict) return rows;
+        return Object.freeze(rows.map(function (command) {
+          if (!command || typeof command !== "object") return command;
+          const entry = dict[command.name];
+          if (!entry) return command;
+          return localize(command, entry);
+        }));
+      } catch (e) {
+        return rows;
+      }
+    };
+    service[MARK] = true;
+    logger?.info?.("[gui-hanhua] 命令面板双语化已挂载（内存 patch，不改内核文件）");
+    return true;
+  } catch (error) {
+    logger?.warn?.("[gui-hanhua] commands 包装失败: " + String(error && error.message ? error.message : error));
+    return false;
+  }
 }
